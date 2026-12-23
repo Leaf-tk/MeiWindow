@@ -40,13 +40,13 @@ class ModuleMain : XposedModule() {
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         processName = param.processName
-        if (param.processName == PROCESS_SYSTEM) {
+        if (param.processName.equals(PROCESS_SYSTEM)) {
             // system_server：安装点在 onSystemServerStarting（那里才拿得到它的 classloader）。
             // 这里不做 hidden-API 豁免 —— 它本身就是平台进程。
             log(Log.INFO, TAG, "MODULE_LOADED_SYSTEM_SERVER")
             return
         }
-        if (param.processName != PROCESS_SYSTEM_UI) {
+        if (!param.processName.equals(PROCESS_SYSTEM_UI)) {
             log(Log.WARN, TAG, "MODULE_SKIPPED_UNEXPECTED_PROCESS")
             return
         }
