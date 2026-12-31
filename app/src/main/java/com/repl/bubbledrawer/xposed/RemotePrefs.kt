@@ -329,6 +329,7 @@ object RemotePrefs {
     fun clampRecommendCount(value: Int): Int = value.coerceIn(RECOMMEND_COUNT_MIN, RECOMMEND_COUNT_MAX)
     /** 实验性：Flyme 样式轻量小窗设置 */
     const val KEY_FLYME_FREEFORM_ENABLED = "flyme_freeform_enabled"
+    const val KEY_FLYME_FREEFORM_DETACHED_HANDLE = "flyme_freeform_detached_handle"
     const val KEY_FLYME_FREEFORM_CENTER = "flyme_freeform_center"
     const val KEY_FLYME_FREEFORM_VERTICAL_PCT = "flyme_freeform_vertical_pct"
     const val KEY_FLYME_FREEFORM_NO_OFFSET = "flyme_freeform_no_offset"
@@ -392,6 +393,7 @@ object RemotePrefs {
     const val DEFAULT_HOME_KEEP_FREEFORM = false
 
     const val DEFAULT_FLYME_FREEFORM_ENABLED = false
+    const val DEFAULT_FLYME_FREEFORM_DETACHED_HANDLE = false
     const val DEFAULT_FLYME_FREEFORM_CENTER = true
 
     /**
@@ -538,6 +540,7 @@ object RemotePrefs {
         val recommendCount: Int = DEFAULT_RECOMMEND_COUNT,
         /** 实验性：Flyme 样式轻量小窗设置 */
         val flymeFreeformEnabled: Boolean = DEFAULT_FLYME_FREEFORM_ENABLED,
+        val flymeFreeformDetachedHandle: Boolean = DEFAULT_FLYME_FREEFORM_DETACHED_HANDLE,
         val flymeFreeformCenter: Boolean = DEFAULT_FLYME_FREEFORM_CENTER,
         /** 小窗上下位置：占「上下余量」的百分比，0 = 正中（横屏不生效） */
         val flymeFreeformVerticalPct: Int = DEFAULT_FLYME_FREEFORM_VERTICAL_PCT,
@@ -678,6 +681,7 @@ object RemotePrefs {
             recommendEnabled = sp.getBoolean(KEY_RECOMMEND_ENABLED, DEFAULT_RECOMMEND_ENABLED),
             recommendCount = recommendCount,
             flymeFreeformEnabled = sp.getBoolean(KEY_FLYME_FREEFORM_ENABLED, DEFAULT_FLYME_FREEFORM_ENABLED),
+            flymeFreeformDetachedHandle = sp.getBoolean(KEY_FLYME_FREEFORM_DETACHED_HANDLE, DEFAULT_FLYME_FREEFORM_DETACHED_HANDLE),
             flymeFreeformCenter = sp.getBoolean(KEY_FLYME_FREEFORM_CENTER, DEFAULT_FLYME_FREEFORM_CENTER),
             flymeFreeformVerticalPct = sp.getInt(KEY_FLYME_FREEFORM_VERTICAL_PCT, DEFAULT_FLYME_FREEFORM_VERTICAL_PCT)
                 .coerceIn(FLYME_FREEFORM_VERTICAL_MIN, FLYME_FREEFORM_VERTICAL_MAX),

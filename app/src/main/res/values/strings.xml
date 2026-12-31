@@ -157,6 +157,8 @@
     <string name="exp_flyme_freeform_title">启用 Flyme 样式小窗</string>
     <string name="exp_flyme_freeform_summary">小窗以轻量模式打开：点外部退出、小白条手势转换</string>
     <string name="exp_section_window_tuning">窗口尺寸与位置</string>
+    <string name="exp_detached_handle">小窗外置手柄（实验）</string>
+    <string name="exp_detached_handle_summary">在小窗下方显示独立横线，有头像栏时显示在头像栏下方。重新打开小窗生效。</string>
     <string name="exp_center_window">小窗水平居中</string>
     <string name="exp_center_window_summary">横向居中（扇形划出来的那一边仍然优先）</string>
     <string name="exp_window_vertical">小窗垂直位置</string>

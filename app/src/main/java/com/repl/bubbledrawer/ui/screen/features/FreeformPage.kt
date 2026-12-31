@@ -93,6 +93,15 @@ fun FreeformPage(
         groupedCardItems(
             keyPrefix = "exp-window",
             items = buildList {
+                add(CardItem("detached-handle") {
+                    SwitchRow(
+                        title = stringResource(R.string.exp_detached_handle),
+                        summary = stringResource(R.string.exp_detached_handle_summary),
+                        checked = snap.flymeFreeformDetachedHandle,
+                        enabled = freeformOn,
+                        onCheckedChange = actions::setFlymeFreeformDetachedHandle,
+                    )
+                })
                 add(CardItem("center-window") {
                     SwitchRow(
                         title = stringResource(R.string.exp_center_window),

@@ -23,6 +23,7 @@ import com.repl.bubbledrawer.launch.FlymeFreeformController
 import com.repl.bubbledrawer.launch.MiuiFreeform
 import com.repl.bubbledrawer.shortcut.AggregatePayment
 import com.repl.bubbledrawer.shortcut.ShortcutRepository
+import com.repl.bubbledrawer.xposed.DetachedHandle
 import com.repl.bubbledrawer.xposed.ModuleResources
 import com.repl.bubbledrawer.xposed.RemotePrefs
 
@@ -192,11 +193,12 @@ class ContactBarController(
     private var task: Any? = null
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == RemotePrefs.KEY_CONTACT_BAR) {
+        if (key == RemotePrefs.KEY_CONTACT_BAR || key == RemotePrefs.KEY_FLYME_FREEFORM_ENABLED ||
+            key == RemotePrefs.KEY_FLYME_FREEFORM_DETACHED_HANDLE) {
             onMain {
                 log(Log.INFO, "CONTACT_BAR_PREF_CHANGED enabled=${enabled()} thread=${Thread.currentThread().name}")
                 // 聚合支付不受这个开关管（它是被显式点出来的，不是小窗的附属条）。
-                if (!payActive && !enabled()) detach("PREF_OFF")
+                if (!payActive && !enabled() && !DetachedHandle.enabled(prefs)) detach("PREF_OFF")
                 scheduleFrame()
             }
         }
@@ -983,7 +985,7 @@ class ContactBarController(
     private fun scheduleNext() {
         // 支付小窗还没到位的空档：靠 Appeared/Focused 事件推进 + pending 超时兜底，无需空转。
         if (task == null) return
-        if (!payActive && !enabled()) return
+        if (!payActive && !enabled() && !DetachedHandle.enabled(prefs)) return
         if (SystemClock.uptimeMillis() < fastUntil) {
             scheduleFrame()
         } else {
@@ -1013,7 +1015,7 @@ class ContactBarController(
      * 事件比定时器快：拖动一开始就跟上，不必等下一次 tick。
      */
     private fun kick() {
-        if (task == null || (!payActive && !enabled())) return
+        if (task == null || (!payActive && !enabled() && !DetachedHandle.enabled(prefs))) return
         if (idleMode) {
             idleMode = false
             log(Log.INFO, "CONTACT_BAR_LOOP per-frame (window moving)")
@@ -1026,12 +1028,13 @@ class ContactBarController(
     private fun onFrame() {
         // 聚合支付不受 contactBar 开关管（它是被显式点出来的）；窗口几何与会话模式共用同一条链，
         // 差别只在数据源：支付模式不读通知会话，条上画的是支付入口。
-        if (!payActive && !enabled()) {
-            if (added) detach("DISABLED")
+        if (!payActive && !enabled() && !DetachedHandle.enabled(prefs)) {
+            if (added || line != null) detach("DISABLED")
             return
         }
         val info = task ?: run {
             // 支付小窗还没到位（刚触发，等 Appeared/Focused 事件）—— 空档里不画任何东西。
+            releaseLine()
             if (payActive && added) detach("PAY_WAIT_WINDOW")
             return
         }
@@ -1079,6 +1082,13 @@ class ContactBarController(
             return
         }
 
+        val showLine = DetachedHandle.enabled(prefs)
+        if (payActive || enabled()) updateRow(info, bounds)
+        else if (added) detachRow("PREF_OFF")
+        if (showLine) drawLine(info, bounds, lastRect.takeIf { added }) else releaseLine()
+    }
+
+    private fun updateRow(info: Any, bounds: Rect) {
         // Size gate: a window dragged down to a thumbnail has no room for a name row (user setting,
         // 0 disables it). Expressed against the screen width, which is what the slider shows.
         val minPct = minWidthPct()
@@ -1086,7 +1096,7 @@ class ContactBarController(
             val screenWidth = wm.currentWindowMetrics.bounds.width()
             if (bounds.width() * 100 < minPct * screenWidth) {
                 // Stable reason so a drag through the threshold logs once, not per percentage point.
-                detach("TOO_SMALL")
+                detachRow("TOO_SMALL")
                 return
             }
         }
@@ -1107,7 +1117,7 @@ class ContactBarController(
             if (items.isEmpty()) {
                 // [refreshData] 已经知道原因（不是聊天应用 / 没有会话）时不重复报一个笼统的 NO_CONTACTS：
                 // 以前这两行在同一个 pass 里一前一后地打，看上去就是"每帧都在隐藏又隐藏"。
-                detach(lastDataReason ?: "NO_CONTACTS")
+                detachRow(lastDataReason ?: "NO_CONTACTS")
                 return
             }
         }
@@ -1115,7 +1125,7 @@ class ContactBarController(
         val rect = layoutFor(bounds)
         if (rect == null) {
             // No room that avoids the keyboard — the window already fills what is left above it.
-            detach("IME_NO_ROOM")
+            detachRow("IME_NO_ROOM")
             return
         }
         if (!added) {
@@ -1587,12 +1597,109 @@ class ContactBarController(
         if (applied) currentLeash = leash
     }
 
+    private var line: SurfaceControl? = null
+    private var lineLeash: SurfaceControl? = null
+    private var lineRect: Rect? = null
+    private var lineBufferWidth = 0
+    private var lineHit: HandlePlacement.HitBox? = null
+    private var lineTask = -1
+    private var retryLineAt = 0L
+
+    private fun releaseLine() {
+        HandleFrameSync.clear(line)
+        DetachedHandle.setHit(-1, null)
+        val sc = line ?: return
+        line = null
+        lineHit = null
+        lineRect = null
+        lineLeash = null
+        runCatching {
+            if (sc.isValid) SurfaceControl.Transaction().use { it.reparent(sc, null).apply() }
+        }
+        sc.release()
+    }
+
+    private fun drawLine(info: Any, bounds: Rect, row: Rect?) {
+        if (SystemClock.uptimeMillis() < retryLineAt) return
+        runCatching {
+            val metrics = wm.currentWindowMetrics
+            val screen = metrics.bounds
+            val nav = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars()).bottom
+            val ime = if (FlymeFreeformController.isImeShowing()) FlymeFreeformController.imeHeightPx() else 0
+            // One fixed-size surface in display pixels, independent of the task scale.
+            val bufferWidth = dp(116)
+            val w = Math.round(HandlePlacement.width(bounds.width().toFloat(), bufferWidth))
+            val h = dp(10) // 5 dp pill plus shadow padding
+            val limit = screen.height() - maxOf(nav, ime)
+            val top = HandlePlacement.top(bounds.bottom, row?.bottom, limit, dp(HandlePlacement.GAP_DP), h)
+            if (top == null || w <= dp(4) || w > screen.width()) return releaseLine()
+            val left = (bounds.centerX() - w / 2).coerceIn(0, screen.width() - w)
+            val rect = Rect(left, top, left + w, top + h)
+            val id = FreeformTask.taskId(info)
+            val leash = resolveLeash(info)?.takeIf { it.isValid }
+            if (line?.isValid != true || HandlePlacement.needsBuffer(
+                    lineTask, id, lineBufferWidth, lineRect?.height() ?: 0, bufferWidth, h)) {
+                releaseLine()
+                val organizer = FlymeFreeformController.getRootTaskDisplayAreaOrganizer() ?: return
+                val builder = SurfaceControl.Builder().setName("MeiWindowHandle-$id")
+                    .setBufferSize(bufferWidth, h).setFormat(android.graphics.PixelFormat.RGBA_8888)
+                checkNotNull(attachMethodFor(organizer)).invoke(organizer, displayOrNull()?.displayId ?: Display.DEFAULT_DISPLAY, builder)
+                val created = builder.build()
+                line = created
+                lineTask = id
+                lineBufferWidth = bufferWidth
+                val surface = android.view.Surface(created)
+                try {
+                    val canvas = surface.lockCanvas(null)
+                    try {
+                        canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+                        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                        val inset = h / 4f
+                        // Transparent buffer, with a diffuse shadow for contrast on light backgrounds.
+                        p.color = 0x99ffffff.toInt()
+                        p.setShadowLayer(inset * 0.85f, 0f, inset * 0.2f, 0x59000000)
+                        canvas.drawRoundRect(inset, inset, bufferWidth - inset, h - inset, inset, inset, p)
+                    } finally { surface.unlockCanvasAndPost(canvas) }
+                } finally { surface.release() }
+                log(Log.INFO, "MEI_HANDLE_CREATED task=$id rect=$rect row=$row")
+            }
+            // Keep the target below the avatar buttons and above the keyboard/navigation area.
+            val hit = HandlePlacement.hitBox(left, rect.right, maxOf(bounds.bottom, row?.bottom ?: 0),
+                screen.width(), limit, dp(12), dp(32))
+            val sc = checkNotNull(line)
+            val layout = HandlePlacement.Layout(bufferWidth, h, screen.width(), limit, dp(HandlePlacement.GAP_DP),
+                maxOf(0, (row?.bottom ?: bounds.bottom) - bounds.bottom), dp(12), dp(32))
+            when (HandleFrameSync.bind(id, sc, layout)) {
+                HandleFrameSync.Owner.ROM -> return
+                HandleFrameSync.Owner.RESTORE -> Unit
+                HandleFrameSync.Owner.FALLBACK ->
+                    if (rect == lineRect && leash === lineLeash && hit == lineHit) return
+            }
+            if (leash == null || !txCall(txSetRelativeLayer, sc, leash, 2)) tx.setLayer(sc, LAYER_WITHOUT_LEASH)
+            tx.setScale(sc, w.toFloat() / bufferWidth, 1f)
+                .setPosition(sc, left.toFloat(), top.toFloat()).setVisibility(sc, true).apply()
+            lineLeash = leash
+            lineRect = rect
+            lineHit = hit
+            DetachedHandle.setHit(id, Rect(hit.left, hit.top, hit.right, hit.bottom))
+        }.onFailure {
+            releaseLine()
+            retryLineAt = SystemClock.uptimeMillis() + ATTACH_RETRY_MS
+            logger(Log.WARN, "MEI_HANDLE_FAILED", it)
+        }
+    }
+
+    private fun detach(reason: String) {
+        releaseLine()
+        detachRow(reason)
+    }
+
     /**
      * Hide the contact bar surface. Deliberately keeps [items] and [currentPkg]: a
      * mini window that is restored to a normal one, or a bar hidden by a transient state, must come
      * back instantly instead of waiting for the next notification refresh.
      */
-    private fun detach(reason: String) {
+    private fun detachRow(reason: String) {
         val sc = rootSurface
         if (sc != null && sc.isValid) {
             runCatching {
@@ -1640,7 +1747,7 @@ class ContactBarController(
         if (pkg == null || pkg !in RecentConversations.IM_WHITELIST) {
             items = emptyList()
             lastDataReason = "NOT_IM_APP"
-            detach("NOT_IM_APP")
+            detachRow("NOT_IM_APP")
             return@onMain
         }
         val list = recent.conversations(pkg, force)

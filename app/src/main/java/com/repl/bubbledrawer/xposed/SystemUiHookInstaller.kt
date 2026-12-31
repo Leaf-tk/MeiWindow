@@ -31,9 +31,17 @@ class SystemUiHookInstaller(
     @Volatile
     private var appContext: Context? = null
 
+    private fun installHandle(classLoader: ClassLoader) {
+        runCatching { DetachedHandle.install(module, prefs, classLoader) }
+            .onFailure { module.log(Log.WARN, TAG, "DETACHED_HANDLE_UNAVAILABLE", it) }
+        runCatching { com.repl.bubbledrawer.contactbar.HandleFrameSync.install(module, classLoader) }
+            .onFailure { module.log(Log.WARN, TAG, "MEI_FRAME_SYNC_UNAVAILABLE", it) }
+    }
+
     fun install(classLoader: ClassLoader) {
         // Keep the resolved classloader for the back-gesture corner gate below.
         appClassLoader = classLoader
+        installHandle(classLoader)
         // Install hooks for Flyme-style lightweight freeform window
         runCatching {
             com.repl.bubbledrawer.launch.FlymeFreeformController.installHooks(module, prefs, classLoader)
@@ -116,6 +124,7 @@ class SystemUiHookInstaller(
     fun reinstall(context: Context) {
         appContext = context
         appClassLoader = appClassLoader ?: context.classLoader
+        installHandle(appClassLoader ?: context.classLoader)
         if (bound.compareAndSet(false, true)) {
             module.log(Log.INFO, TAG, "SYSTEMUI_CORNER_REINSTALLED_AFTER_HOT_RELOAD")
             startInputMonitor(context)

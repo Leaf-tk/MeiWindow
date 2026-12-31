@@ -214,6 +214,7 @@ object RemoteBridge {
             .putBoolean(RemotePrefs.KEY_RECOMMEND_ENABLED, snap.recommendEnabled)
             .putInt(RemotePrefs.KEY_RECOMMEND_COUNT, snap.recommendCount)
             .putBoolean(RemotePrefs.KEY_FLYME_FREEFORM_ENABLED, snap.flymeFreeformEnabled)
+            .putBoolean(RemotePrefs.KEY_FLYME_FREEFORM_DETACHED_HANDLE, snap.flymeFreeformDetachedHandle)
             .putBoolean(RemotePrefs.KEY_FLYME_FREEFORM_CENTER, snap.flymeFreeformCenter)
             .putInt(RemotePrefs.KEY_FLYME_FREEFORM_VERTICAL_PCT, snap.flymeFreeformVerticalPct)
             .putBoolean(RemotePrefs.KEY_FLYME_FREEFORM_NO_OFFSET, snap.flymeFreeformNoOffset)

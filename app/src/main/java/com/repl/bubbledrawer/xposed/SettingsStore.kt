@@ -365,6 +365,9 @@ object SettingsStore {
     fun setFlymeFreeformEnabled(context: Context, enabled: Boolean) =
         putBoolean(context, RemotePrefs.KEY_FLYME_FREEFORM_ENABLED, enabled)
 
+    fun setFlymeFreeformDetachedHandle(context: Context, enabled: Boolean) =
+        putBoolean(context, RemotePrefs.KEY_FLYME_FREEFORM_DETACHED_HANDLE, enabled)
+
     fun setFlymeFreeformCenter(context: Context, enabled: Boolean) =
         putBoolean(context, RemotePrefs.KEY_FLYME_FREEFORM_CENTER, enabled)
 
