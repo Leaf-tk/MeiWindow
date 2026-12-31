@@ -41,16 +41,12 @@ class BackGestureGuard(
         if (installed) return
         installed = true
         hookCommit(classLoader)
-        hookMonitorCreationObserver()
-        hookTokenPilferObserver()
     }
 
     /**
      * Commit-side suppression, only ever armed for strokes the drawer CLAIMED.
      * `EdgeBackGestureHandler`'s BackCallback is `EdgeBackGestureHandler$5` on this
-     * HyperOS build; R8 strips the InnerClasses attribute, so `declaredClasses` can be
-     * empty — hence the numbered candidates first, then `declaredClasses` as a fallback
-     * for other ROMs, with a shape check on every candidate before hooking.
+     * HyperOS build; check it first before probing declaredClasses and other suffixes.
      */
     private fun hookCommit(classLoader: ClassLoader) {
         try {
@@ -59,19 +55,28 @@ class BackGestureGuard(
                     "com.android.systemui.navigationbar.gestural.EdgeBackGestureHandler",
                 )
             }.getOrNull() ?: return // vanilla AOSP layout differs; the drawer needs no guard there
-            val candidates = ArrayList<Class<*>>()
-            for (suffix in 1..9) {
-                runCatching { classLoader.loadClass(handler.name + "$" + suffix) }
-                    .getOrNull()?.let { candidates.add(it) }
-            }
-            candidates.addAll(handler.declaredClasses)
-            val callbacks = candidates.distinct().filter { c ->
+
+            fun isBackCallback(c: Class<*>): Boolean =
                 c.declaredMethods.any { it.name == "triggerBack" && it.parameterCount == 0 } &&
                     c.declaredMethods.any {
                         it.name == "setTriggerBack" && it.parameterCount == 1 &&
                             (it.parameterTypes[0] == Boolean::class.javaPrimitiveType ||
                                 it.parameterTypes[0] == java.lang.Boolean::class.java)
                     }
+
+            val fastHit = runCatching { classLoader.loadClass(handler.name + "\$5") }
+                .getOrNull()?.takeIf(::isBackCallback)
+            val callbacks = if (fastHit != null) {
+                listOf(fastHit)
+            } else {
+                val candidates = ArrayList<Class<*>>()
+                for (suffix in 1..9) {
+                    if (suffix == 5) continue
+                    runCatching { classLoader.loadClass(handler.name + "$" + suffix) }
+                        .getOrNull()?.let { candidates.add(it) }
+                }
+                candidates.addAll(handler.declaredClasses)
+                candidates.distinct().filter(::isBackCallback)
             }
             if (callbacks.isEmpty()) {
                 logger(Log.WARN, "BACK_COMMIT_GUARD_NO_TARGET", null)
@@ -103,56 +108,5 @@ class BackGestureGuard(
         } catch (t: LinkageError) {
             logger(Log.WARN, "BACK_COMMIT_GUARD_LINKAGE", t)
         }
-    }
-
-    /**
-     * READ-ONLY field diagnostics. Logs every gesture monitor this process creates, so
-     * `dumpsys input` questions ("which channel owns the side band?") can be answered
-     * from the module log alone on a device without adb. Our own corner monitor shows
-     * up here too, which makes the transport actually in use visible.
-     */
-    private fun hookMonitorCreationObserver() {
-        val clazz = runCatching {
-            Class.forName("android.hardware.input.InputManagerGlobal")
-        }.getOrNull() ?: return
-        clazz.declaredMethods.filter { it.name == "monitorGestureInput" }
-            .forEachIndexed { i, m ->
-                runCatching { m.isAccessible = true }
-                module.hook(m)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("bubbledrawer.monitor_creator." + i)
-                    .intercept { chain ->
-                        val name = chain.getArgs().firstOrNull() as? String
-                        logger(Log.INFO, "MONITOR_CREATED name=$name", null)
-                        chain.proceed()
-                    }
-            }
-    }
-
-    /**
-     * READ-ONLY diagnostics for the token-level pilfer path
-     * (`InputManagerGlobal.pilferPointers(IBinder)`) — the same API the drawer uses for
-     * its own claim. Logging it proves, per stroke, whether anything ELSE took the
-     * stream over; `own=true` is our own corner claim.
-     */
-    private fun hookTokenPilferObserver() {
-        val clazz = runCatching {
-            Class.forName("android.hardware.input.InputManagerGlobal")
-        }.getOrNull() ?: return
-        val m = clazz.declaredMethods.firstOrNull {
-            it.name == "pilferPointers" && it.parameterCount == 1 &&
-                it.parameterTypes[0] == android.os.IBinder::class.java
-        } ?: return
-        runCatching { m.isAccessible = true }
-        module.hook(m)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .setId("bubbledrawer.token_pilfer_observer")
-            .intercept { chain ->
-                val stack = Thread.currentThread().stackTrace.drop(2).take(4).joinToString("<-") {
-                    it.className.substringAfterLast('.') + "." + it.methodName
-                }
-                logger(Log.INFO, "TOKEN_PILFER at=$stack", null)
-                chain.proceed() // observe only — never change behavior here
-            }
     }
 }

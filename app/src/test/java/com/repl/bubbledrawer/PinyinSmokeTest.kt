@@ -84,4 +84,14 @@ class PinyinSmokeTest {
         assertEquals("WX", AppSortKey.initialsOf("微信"))
         assertEquals("ZFB", AppSortKey.initialsOf("支付宝"))
     }
+
+    @Test
+    fun computeMatchesSeparateCalls() {
+        for (label in listOf("微信", "支付宝", "美团外卖", "QQ", "bilibili", "360清理")) {
+            assertEquals(
+                AppSortKey.of(label) to AppSortKey.initialsOf(label),
+                AppSortKey.compute(label),
+            )
+        }
+    }
 }

@@ -63,6 +63,7 @@ class ContactBarController(
     private val wm = host.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private val recent = RecentConversations(host, logger)
+    private val prefsCache = com.repl.bubbledrawer.xposed.RemotePrefsCache(prefs)
 
     /**
      * Every window/view operation happens on the SystemUI **main** thread, whatever thread the event
@@ -207,8 +208,6 @@ class ContactBarController(
         // Bind the frame loop to the main thread's Choreographer up front (the constructor itself may
         // run on the module's own thread after a hot reload).
         onMain { mainChoreographer = Choreographer.getInstance() }
-        // 自检：视图宿主的构造器能不能探测到（探测太窄的那次就是条整个不显示，见 resolveViewHostConstructor）。
-        onMain { runCatching { logViewHostProbe() } }
         // 窗口一动就切回逐帧跟随（ROM 的 `startGestureAnimation` hook 转发，见 [onFreeformWindowMotion]）。
         onFreeformWindowMotion = { onMain { kick() } }
         RecentConversations.onChanged = {
@@ -219,10 +218,10 @@ class ContactBarController(
                 refreshData(force = true)
             }
         }
-        // Whatever is already posted when the module loads (install, SystemUI restart) counts as
-        // recent conversations too.
-        onMain { recent.observe() }
     }
+
+    /** 延迟到启动空闲后再扫描已有通知，不拖慢 SystemUI 启动。 */
+    fun observeInitialNotifications() = onMain { recent.observe() }
 
     // ---------------------------------------------------------------- FreeformObserver
 
@@ -1322,24 +1321,12 @@ class ContactBarController(
         }
         runCatching { found.isAccessible = true }
         scvhConstructor = found
+        log(
+            Log.INFO,
+            "CONTACT_BAR_VIEW_HOST_CTOR ok=true params=" +
+                found.parameterTypes.joinToString { it.simpleName },
+        )
         return found
-    }
-
-    /** 加载时的一次性自检：构造器探测有没有结果（这版 ROM 上曾经因为探测太窄而整条不显示）。 */
-    private fun logViewHostProbe() {
-        val display = displayOrNull() ?: return
-        val wwmClass = runCatching { Class.forName("android.view.WindowlessWindowManager") }.getOrNull()
-            ?: return
-        runCatching {
-            val ctor = resolveViewHostConstructor(host, display, wwmClass)
-            log(
-                Log.INFO,
-                "CONTACT_BAR_VIEW_HOST_CTOR ok=true params=" +
-                    ctor.parameterTypes.joinToString { it.simpleName },
-            )
-        }.onFailure {
-            logger(Log.WARN, "CONTACT_BAR_VIEW_HOST_CTOR ok=false", it)
-        }
     }
 
     /** 视图的"窗口参数"。`token` 必须留空：WWM 不是 `system_server`，随机 token 只会让每个尺寸变化都变成一个新窗口。 */
@@ -1820,10 +1807,10 @@ class ContactBarController(
 
     // ---------------------------------------------------------------- lifecycle
 
-    private fun enabled(): Boolean = runCatching { RemotePrefs.read(prefs).contactBar }.getOrDefault(false)
+    private fun enabled(): Boolean = runCatching { prefsCache.get().contactBar }.getOrDefault(false)
 
     /** Hide-threshold in percent of the screen width; 0 disables the size gate entirely. */
-    private fun minWidthPct(): Int = runCatching { RemotePrefs.read(prefs).contactBarMinWidthPct }.getOrDefault(0)
+    private fun minWidthPct(): Int = runCatching { prefsCache.get().contactBarMinWidthPct }.getOrDefault(0)
 
     private fun logGeometry(info: Any, bounds: Rect, rect: Rect) {
         val now = SystemClock.uptimeMillis()
@@ -1838,6 +1825,7 @@ class ContactBarController(
     }
 
     fun dispose() = onMain {
+        prefsCache.close()
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
         if (RecentConversations.onChanged != null) RecentConversations.onChanged = null
         main.removeCallbacks(idleTick)

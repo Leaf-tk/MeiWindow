@@ -40,6 +40,17 @@ object AppPredictor {
     @Volatile
     private var weeklyUsageTimes: Map<String, Long> = emptyMap()
 
+    @Volatile
+    private var lastRecs: List<BubbleApp> = emptyList()
+
+    @Volatile
+    private var cachedNetwork: String = "WIFI"
+
+    @Volatile
+    private var cachedNetworkAt: Long = 0L
+
+    private const val NETWORK_CACHE_MS = 5_000L
+
     // System packages to ignore during training
     private val SYSTEM_IGNORED_PKGS = setOf(
         "com.android.systemui",
@@ -56,15 +67,57 @@ object AppPredictor {
      * Android's 7-day UsageEvents and UsageStats (SystemUI UID 1000 has native access).
      */
     fun initIfNeeded(context: Context) {
+        if (!com.repl.bubbledrawer.data.AppRepository.userUnlocked(context)) return
         if (!initialized.compareAndSet(false, true)) return
 
         scope.launch {
             try {
                 loadHistoryFromUsageStats(context.applicationContext)
             } catch (t: Throwable) {
+                initialized.set(false)
                 Log.w(TAG, "Failed to load usage history for predictor training", t)
             }
         }
+    }
+
+    /**
+     * Ensures 7-day usage history is loaded and pre-computes cached recommendations off the main thread
+     * so the very first More Apps panel open renders recommendations synchronously on frame 1.
+     */
+    suspend fun prewarm(
+        context: Context,
+        allApps: List<BubbleApp>,
+        pinnedKeys: Set<String>,
+        maxCount: Int,
+    ) = withContext(Dispatchers.IO) {
+        if (!com.repl.bubbledrawer.data.AppRepository.userUnlocked(context)) return@withContext
+        if (initialized.compareAndSet(false, true)) {
+            try {
+                loadHistoryFromUsageStats(context.applicationContext)
+            } catch (t: Throwable) {
+                initialized.set(false)
+                Log.w(TAG, "Failed to prewarm usage history", t)
+            }
+        }
+        if (allApps.isNotEmpty() && maxCount > 0) {
+            lastRecs = getRecommendations(context, allApps, pinnedKeys, maxCount)
+        }
+    }
+
+    /** Zero-IPC synchronous view of previously computed recommendations for frame-1 seeding. */
+    fun peekCachedRecommendations(
+        allApps: List<BubbleApp>,
+        pinnedKeys: Set<String>,
+        maxCount: Int,
+    ): List<BubbleApp> {
+        if (maxCount <= 0 || allApps.isEmpty()) return emptyList()
+        val cached = lastRecs
+        if (cached.isEmpty()) return emptyList()
+        val availableKeys = allApps.mapTo(HashSet(allApps.size)) { "${it.packageName}#${it.userId}" }
+        return cached.filter {
+            val key = "${it.packageName}#${it.userId}"
+            key in availableKeys && key !in pinnedKeys
+        }.take(maxCount)
     }
 
     private suspend fun loadHistoryFromUsageStats(context: Context) = withContext(Dispatchers.IO) {
@@ -251,14 +304,20 @@ object AppPredictor {
             }
         }
 
-        return result.take(maxCount)
+        val out = result.take(maxCount)
+        lastRecs = out
+        return out
     }
 
     private fun getNetworkType(context: Context): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (cachedNetworkAt != 0L && now - cachedNetworkAt < NETWORK_CACHE_MS) {
+            return cachedNetwork
+        }
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return "OFFLINE"
-        return runCatching {
-            val active = cm.activeNetwork ?: return "OFFLINE"
-            val caps = cm.getNetworkCapabilities(active) ?: return "OFFLINE"
+        val resolved = runCatching {
+            val active = cm.activeNetwork ?: return@runCatching "OFFLINE"
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching "OFFLINE"
             when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "MOBILE"
@@ -266,5 +325,8 @@ object AppPredictor {
                 else -> "OTHER"
             }
         }.getOrDefault("WIFI")
+        cachedNetwork = resolved
+        cachedNetworkAt = now
+        return resolved
     }
 }

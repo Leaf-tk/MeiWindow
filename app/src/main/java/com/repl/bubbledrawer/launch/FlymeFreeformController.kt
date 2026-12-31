@@ -50,6 +50,7 @@ class FlymeFreeformController(
     val handler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val vibrator = runCatching { context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator }.getOrNull()
+    private val prefsCache = com.repl.bubbledrawer.xposed.RemotePrefsCache(prefs)
 
     // -----------------------------------------------------------------------------------------
     // Live 小窗 bookkeeping — main thread only; every hook funnels through [onMain].
@@ -88,8 +89,29 @@ class FlymeFreeformController(
     @Volatile var activeTaskInfo: Any? = null
     @Volatile var isTakeover: Boolean = false
 
-    // System-level SurfaceControl background decoration and outside-tap receiver
-    private var backgroundDecoration: FreeformBackgroundDecoration? = null
+    // System-level SurfaceControl background decoration and outside-tap receiver (lazy!)
+    @Volatile
+    private var backgroundDecorationCreated = false
+    private val backgroundDecoration: FreeformBackgroundDecoration by lazy {
+        backgroundDecorationCreated = true
+        FreeformBackgroundDecoration(context, classLoader, prefsCache) {
+            val snap = prefsCache.get()
+            val target = currentTarget()
+            val taskId = target?.let { getTaskId(it) } ?: -1
+            if (snap.flymeFreeformOutsideDismiss && target != null && taskId > 0) {
+                log("OUTSIDE_SURFACE_TAP_DISMISS taskId=$taskId pkg=${FreeformTask.packageName(target)}")
+                suspendWindow(taskId, "OUTSIDE_CLOSE")
+                closeTask(target, taskId)
+                // 两个小窗: the survivor must keep its mask. Re-arm immediately instead of waiting for
+                // the focus change to be reported — if the ROM never reports it, the survivor would be
+                // left unclosable, which is exactly the reported bug.
+                maskTaskId = null
+                refreshMask("AFTER_OUTSIDE_CLOSE")
+            } else {
+                log("OUTSIDE_SURFACE_TAP_IGNORED dismiss=${snap.flymeFreeformOutsideDismiss} target=${target != null}")
+            }
+        }
+    }
 
     /**
      * taskId → 迷你小窗的 `MiuiFreeformModeTaskInfo`（长按菜单要用它调 ROM 的动画与音频）。
@@ -150,36 +172,23 @@ class FlymeFreeformController(
         instance = this
         currentModule = module
         savedContext = context
+    }
+
+    /** Heavy initialization deferred off SystemUI's critical startup path. */
+    fun initAsync() {
         // 上个进程（SystemUI 重启前）没来得及还原的静音音量：这次启动补上，见 MiniAppAudioHelper.attach。
         MiniAppAudioHelper.attach(context)
         // 「保存的大迷你」状态必须写在 SystemUI 自己的持久化存储里：`prefs` 是模块组的只读镜像，
         // 它的 edit() 在 hook 进程里会抛 UnsupportedOperationException（2026-10-24 真机崩溃）。
-        miniScaleStatePrefs = runCatching {
-            val storage = if (context.isDeviceProtectedStorage) {
-                context
-            } else {
-                context.createDeviceProtectedStorageContext()
-            }
-            storage.getSharedPreferences(MINI_STATE_PREFS_NAME, Context.MODE_PRIVATE)
-        }.getOrNull()
-        // Outside tap (the 黑色遮罩 itself is the touch target: a trusted overlay with an input
-        // receiver registered for it, see FreeformBackgroundDecoration). Runs on the main thread.
-        backgroundDecoration = FreeformBackgroundDecoration(context, classLoader, prefs) {
-            val snap = RemotePrefs.read(prefs)
-            val target = currentTarget()
-            val taskId = target?.let { getTaskId(it) } ?: -1
-            if (snap.flymeFreeformOutsideDismiss && target != null && taskId > 0) {
-                log("OUTSIDE_SURFACE_TAP_DISMISS taskId=$taskId pkg=${FreeformTask.packageName(target)}")
-                suspendWindow(taskId, "OUTSIDE_CLOSE")
-                closeTask(target, taskId)
-                // 两个小窗: the survivor must keep its mask. Re-arm immediately instead of waiting for
-                // the focus change to be reported — if the ROM never reports it, the survivor would be
-                // left unclosable, which is exactly the reported bug.
-                maskTaskId = null
-                refreshMask("AFTER_OUTSIDE_CLOSE")
-            } else {
-                log("OUTSIDE_SURFACE_TAP_IGNORED dismiss=${snap.flymeFreeformOutsideDismiss} target=${target != null}")
-            }
+        if (miniScaleStatePrefs == null) {
+            miniScaleStatePrefs = runCatching {
+                val storage = if (context.isDeviceProtectedStorage) {
+                    context
+                } else {
+                    context.createDeviceProtectedStorageContext()
+                }
+                storage.getSharedPreferences(MINI_STATE_PREFS_NAME, Context.MODE_PRIVATE)
+            }.getOrNull()
         }
     }
 
@@ -188,6 +197,7 @@ class FlymeFreeformController(
     }
 
     fun dispose() {
+        prefsCache.close()
         gestureReset()
         cancelMiniFallback()
         runCatching { miniMenuOverlay.dismiss(animate = false) }
@@ -269,7 +279,7 @@ class FlymeFreeformController(
         }
         log("TASK_VANISHED taskId=$taskId remaining=${windows.keys}")
         refreshMask("VANISHED")
-        if (windows.isEmpty()) backgroundDecoration?.release()
+        if (windows.isEmpty() && backgroundDecorationCreated) backgroundDecoration.release()
     }
 
     /** A 小窗 became the focused one (`MultiTaskingTaskRepository.updateFreeformTaskToTop`). */
@@ -464,7 +474,7 @@ class FlymeFreeformController(
     }
 
     private fun applyMaskState(reason: String) {
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         if (!snap.flymeFreeformEnabled || (!snap.flymeFreeformDimBg && !snap.flymeFreeformOutsideDismiss)) {
             clearMask("DISABLED")
             return
@@ -1041,7 +1051,7 @@ class FlymeFreeformController(
         val normal = normalMiniScaleOf(taskInfo, base) ?: return null
         val dm = context.resources.displayMetrics
         // 倍率来自设置里的滑块（默认 1.5 倍），每次点击现读：改完滑块不用重启系统界面。
-        val ratio = miniEnlargeRatioFromPct(RemotePrefs.read(prefs).flymeMiniEnlargePct)
+        val ratio = miniEnlargeRatioFromPct(prefsCache.get().flymeMiniEnlargePct)
         return decideMiniScale(
             taskWidth = base.width(),
             taskHeight = base.height(),
@@ -1293,7 +1303,7 @@ class FlymeFreeformController(
      * being created.
      */
     fun showDim(taskInfo: Any): Boolean {
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         if (!snap.flymeFreeformDimBg && !snap.flymeFreeformOutsideDismiss) {
             hideDim()
             return false
@@ -1318,21 +1328,22 @@ class FlymeFreeformController(
                 "outsideDismiss=$allowOutsideDismiss",
         )
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            backgroundDecoration?.show(organizer, leash, blurRadius, dimAlpha, allowOutsideDismiss)
+            backgroundDecoration.show(organizer, leash, blurRadius, dimAlpha, allowOutsideDismiss)
         } else {
             handler.post {
-                backgroundDecoration?.show(organizer, leash, blurRadius, dimAlpha, allowOutsideDismiss)
+                backgroundDecoration.show(organizer, leash, blurRadius, dimAlpha, allowOutsideDismiss)
             }
         }
         return true
     }
 
     fun hideDim() {
+        if (!backgroundDecorationCreated) return
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            backgroundDecoration?.hide()
+            backgroundDecoration.hide()
         } else {
             handler.post {
-                backgroundDecoration?.hide()
+                backgroundDecoration.hide()
             }
         }
     }
@@ -1340,12 +1351,16 @@ class FlymeFreeformController(
     private class FreeformBackgroundDecoration(
         private val context: Context,
         private val classLoader: ClassLoader,
-        private val prefs: SharedPreferences,
+        private val prefsCache: com.repl.bubbledrawer.xposed.RemotePrefsCache,
         private val onOutsideClick: () -> Unit,
     ) {
         private var surfaceControl: SurfaceControl? = null
         private val transaction = SurfaceControl.Transaction()
         private val windowManager = context.getSystemService(WindowManager::class.java)
+        private val viewConfig by lazy { ViewConfiguration.get(context) }
+        private val touchSlop by lazy { viewConfig.scaledTouchSlop }
+        private val doubleTapSlop by lazy { viewConfig.scaledDoubleTapSlop }
+        private val doubleTapTimeout by lazy { ViewConfiguration.getDoubleTapTimeout().toLong().coerceAtLeast(350L) }
         private var isReceiverRegistered = false
 
         /** Whether the transaction currently has the layer visible (hide must stay idempotent). */
@@ -1511,7 +1526,7 @@ class FlymeFreeformController(
 
         private fun handleInputEvent(event: InputEvent?): Boolean {
             if (event !is MotionEvent) return false
-            val slop = ViewConfiguration.get(context).scaledTouchSlop
+            val slop = touchSlop
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     touchDownX = event.x
@@ -1524,10 +1539,8 @@ class FlymeFreeformController(
                     val dy = abs(event.y - touchDownY)
                     val elapsed = event.eventTime - touchDownTime
                     if (dx <= slop && dy <= slop && elapsed <= 400L) {
-                        val snap = RemotePrefs.read(prefs)
+                        val snap = prefsCache.get()
                         if (snap.flymeFreeformOutsideDismissAction == RemotePrefs.DISMISS_OUTSIDE_DOUBLE) {
-                            val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout().toLong().coerceAtLeast(350L)
-                            val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop
                             val interval = event.eventTime - lastTapUpTime
                             val tapDx = abs(event.x - lastTapUpX)
                             val tapDy = abs(event.y - lastTapUpY)
@@ -1592,7 +1605,7 @@ class FlymeFreeformController(
 
         val bounds = (if (dest != null && !dest.isEmpty) dest else null) ?: getTaskBounds(taskInfo)
         if (bounds != null && !bounds.isEmpty) {
-            val snap = RemotePrefs.read(prefs)
+            val snap = prefsCache.get()
             val targetScale = if (snap.flymeFreeformEnabled) {
                 (snap.flymeFreeformScale.coerceIn(50, 95)) / 100f
             } else getTaskScale(taskInfo)
@@ -1936,35 +1949,93 @@ class FlymeFreeformController(
             }
         }
 
+        @Volatile
+        private var staticPrefsCache: com.repl.bubbledrawer.xposed.RemotePrefsCache? = null
+
+        private fun ensureStaticPrefsCache(prefs: SharedPreferences): com.repl.bubbledrawer.xposed.RemotePrefsCache {
+            staticPrefsCache?.let { return it }
+            return synchronized(this) {
+                staticPrefsCache ?: com.repl.bubbledrawer.xposed.RemotePrefsCache(prefs).also {
+                    staticPrefsCache = it
+                }
+            }
+        }
+
+        private fun readPrefs(prefs: SharedPreferences): RemotePrefs.Snapshot =
+            staticPrefsCache?.get() ?: RemotePrefs.read(prefs)
+
+        fun disposeStaticPrefsCache() {
+            synchronized(this) {
+                staticPrefsCache?.close()
+                staticPrefsCache = null
+            }
+        }
+
         /**
-         * Installs all LSPosed hooks needed for Flyme lightweight freeform features.
+         * Boot-critical capture hooks installed synchronously in `onPackageReady` so early
+         * singletons (`MiuiFreeformModeController`, `MiuiFreeformModeDisplayInfo`, repositories)
+         * cannot construct before we see them.
+         */
+        fun installBootCriticalHooks(
+            module: XposedModule,
+            classLoader: ClassLoader,
+        ) {
+            currentModule = module
+            hookControllerCapture(module, classLoader)
+            hookImeState(module, classLoader)
+            hookTaskRepository(module, classLoader)
+            hookRawTaskAppeared(module, classLoader)
+        }
+
+        /**
+         * Deferred hooks installed after SystemUI's `Application.onCreate` finishes (or immediately
+         * during hot reload). Pre-resolves shared classes once instead of repeating `loadClass`.
+         */
+        fun installDeferredHooks(
+            module: XposedModule,
+            prefs: SharedPreferences,
+            classLoader: ClassLoader,
+        ) {
+            currentModule = module
+            ensureStaticPrefsCache(prefs)
+            val utilsClass = runCatching { classLoader.loadClass("android.util.MiuiMultiWindowUtils") }.getOrNull()
+            val ctrlClass = runCatching {
+                classLoader.loadClass("com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeController")
+            }.getOrNull()
+            val moveHandlerClass = runCatching {
+                classLoader.loadClass("com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeMoveHandler")
+            }.getOrNull()
+            val multiTaskingRepoClass = runCatching {
+                classLoader.loadClass("com.android.wm.shell.multitasking.common.taskmanager.MultiTaskingTaskRepository")
+            }.getOrNull()
+
+            hookFreeformLaunchConfig(module, prefs, classLoader)
+            hookFreeformScale(module, prefs, utilsClass)
+            hookMiniFreeformScale(module, prefs, utilsClass)
+            hookBoundsCentering(module, prefs, classLoader, utilsClass)
+            hookRestoreAvoid(module, prefs, classLoader)
+            hookFreeformAvoidOffset(module, prefs, utilsClass)
+            hookVelocityMonitor(module, classLoader)
+            hookMiniBottomUpLimit(module, classLoader)
+            hookBottomCaptionGestures(module, prefs, moveHandlerClass)
+            hookMiniTouchForMenu(module, prefs, classLoader)
+            hookResizeFocus(module, classLoader)
+            hookTaskExit(module, classLoader, ctrlClass)
+            hookTaskToFront(module, multiTaskingRepoClass)
+            hookGestureAnimation(module, classLoader)
+            hookHomeKeepFreeform(module, prefs, ctrlClass)
+        }
+
+        /**
+         * Installs all LSPosed hooks needed for Flyme lightweight freeform features (hot reload).
          */
         fun installHooks(
             module: XposedModule,
             prefs: SharedPreferences,
             classLoader: ClassLoader,
         ) {
-            currentModule = module
-            hookControllerCapture(module, classLoader)
-            hookFreeformLaunchConfig(module, prefs, classLoader)
-            hookFreeformScale(module, prefs, classLoader)
-            hookMiniFreeformScale(module, prefs, classLoader)
-            hookBoundsCentering(module, prefs, classLoader)
-            hookRestoreAvoid(module, prefs, classLoader)
-            hookFreeformAvoidOffset(module, prefs, classLoader)
-            hookTaskRepository(module, classLoader)
-            hookRawTaskAppeared(module, classLoader)
-            hookVelocityMonitor(module, classLoader)
-            hookMiniBottomUpLimit(module, classLoader)
-            hookTopCaptionMove(module, classLoader)
-            hookBottomCaptionGestures(module, prefs, classLoader)
-            hookMiniTouchForMenu(module, prefs, classLoader)
-            hookResizeFocus(module, classLoader)
-            hookTaskExit(module, classLoader)
-            hookTaskToFront(module, classLoader)
-            hookImeState(module, classLoader)
-            hookGestureAnimation(module, classLoader)
-            hookHomeKeepFreeform(module, prefs, classLoader)
+            installBootCriticalHooks(module, classLoader)
+            installDeferredHooks(module, prefs, classLoader)
         }
 
         /**
@@ -1983,32 +2054,20 @@ class FlymeFreeformController(
             classLoader: ClassLoader,
         ) {
             if (currentModule == null) currentModule = module
+            ensureStaticPrefsCache(prefs)
+            val utilsClass = runCatching { classLoader.loadClass("android.util.MiuiMultiWindowUtils") }.getOrNull()
             hookFreeformLaunchConfig(module, prefs, classLoader)
-            hookFreeformScale(module, prefs, classLoader)
-            hookMiniFreeformScale(module, prefs, classLoader)
-            hookBoundsCentering(module, prefs, classLoader)
-            hookFreeformAvoidOffset(module, prefs, classLoader)
+            hookFreeformScale(module, prefs, utilsClass)
+            hookMiniFreeformScale(module, prefs, utilsClass)
+            hookBoundsCentering(module, prefs, classLoader, utilsClass)
+            hookFreeformAvoidOffset(module, prefs, utilsClass)
         }
 
-        /**
-         * "Which 小窗 is focused now" — `MultiTaskingTaskRepository.updateFreeformTaskToTop(int,
-         * String)` is called for every freeform focus gain (`onTaskInfoChanged` :509-512 when
-         * `runningTaskInfo.isFocused`) and from `MiuiFreeformModeController` `moveToFront` (:2800).
-         *
-         * Two consumers: the contact bar (it must know both that another window took focus — hide — and
-         * that its own got it back, which a plain tap never reports), and the 黑色遮罩, which has to
-         * follow the focused window. The repository itself comes along because it is the only place
-         * that can turn a bare task id back into a window object (`getMiuiFreeformTaskInfo` /
-         * `getMultiTaskingTaskInfo`) — the mask needs that leash for a 小窗 whose appearance the
-         * freeform pipeline never announced.
-         */
         private fun hookTaskToFront(
             module: XposedModule,
-            classLoader: ClassLoader,
+            preloadedCls: Class<*>?,
         ) {
-            val cls = runCatching {
-                classLoader.loadClass("com.android.wm.shell.multitasking.common.taskmanager.MultiTaskingTaskRepository")
-            }.getOrNull() ?: return
+            val cls = preloadedCls ?: return
             cls.declaredMethods
                 .filter { it.name == "updateFreeformTaskToTop" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
                 .forEach { m ->
@@ -2183,14 +2242,19 @@ class FlymeFreeformController(
         private fun hookTaskExit(
             module: XposedModule,
             classLoader: ClassLoader,
+            ctrlClass: Class<*>?,
         ) {
-            val candidates = listOf(
-                "com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeController",
-                "com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeController\$MiuiFreeformModeControlImpl",
+            val classes = listOfNotNull(
+                ctrlClass,
+                runCatching {
+                    classLoader.loadClass(
+                        "com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeController\$MiuiFreeformModeControlImpl",
+                    )
+                }.getOrNull(),
             )
             var installed = 0
-            for (name in candidates) {
-                val cls = runCatching { classLoader.loadClass(name) }.getOrNull() ?: continue
+            for (cls in classes) {
+                val name = cls.name
                 cls.declaredMethods
                     .filter { it.name == "exitFreeformTask" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
                     .forEach { m ->
@@ -2373,7 +2437,7 @@ class FlymeFreeformController(
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .setId("bubbledrawer.freeform.launch_config")
                 .intercept { chain ->
-                    val snap = RemotePrefs.read(prefs)
+                    val snap = readPrefs(prefs)
                     if (!snap.flymeFreeformEnabled) {
                         return@intercept chain.proceed()
                     }
@@ -2418,11 +2482,8 @@ class FlymeFreeformController(
         private fun hookFreeformScale(
             module: XposedModule,
             prefs: SharedPreferences,
-            classLoader: ClassLoader,
+            utilsClass: Class<*>?,
         ) {
-            val utilsClass = runCatching {
-                classLoader.loadClass("android.util.MiuiMultiWindowUtils")
-            }.getOrNull()
             if (utilsClass == null) {
                 log("HOOK_SKIPPED_FreeformScale cls=false")
                 return
@@ -2436,7 +2497,7 @@ class FlymeFreeformController(
                             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                             .setId("bubbledrawer.freeform.scale.${m.name}.${m.parameterCount}")
                             .intercept { chain ->
-                                val snap = RemotePrefs.read(prefs)
+                                val snap = readPrefs(prefs)
                                 if (!snap.flymeFreeformEnabled) return@intercept chain.proceed()
                                 val target = (snap.flymeFreeformScale.coerceIn(50, 95)) / 100f
                                 val rom = (chain.proceed() as? Number)?.toFloat()
@@ -2472,11 +2533,8 @@ class FlymeFreeformController(
         private fun hookMiniFreeformScale(
             module: XposedModule,
             prefs: SharedPreferences,
-            classLoader: ClassLoader,
+            utilsClass: Class<*>?,
         ) {
-            val utilsClass = runCatching {
-                classLoader.loadClass("android.util.MiuiMultiWindowUtils")
-            }.getOrNull()
             if (utilsClass == null) {
                 log("HOOK_SKIPPED_MiniFreeformScale cls=false")
                 return
@@ -2495,7 +2553,7 @@ class FlymeFreeformController(
                         .setId("bubbledrawer.mini.scale.${method.name}.${method.parameterCount}")
                         .intercept { chain ->
                             if (miniScaleHookBypass.get() == true) return@intercept chain.proceed()
-                            val snap = RemotePrefs.read(prefs)
+                            val snap = readPrefs(prefs)
                             if (!snap.flymeMiniMenu) return@intercept chain.proceed()
                             val packageName = chain.args.lastOrNull() as? String
                                 ?: return@intercept chain.proceed()
@@ -2564,11 +2622,9 @@ class FlymeFreeformController(
         private fun hookFreeformAvoidOffset(
             module: XposedModule,
             prefs: SharedPreferences,
-            classLoader: ClassLoader,
+            utilsClass: Class<*>?,
         ) {
-            val utilsClass = runCatching {
-                classLoader.loadClass("android.util.MiuiMultiWindowUtils")
-            }.getOrNull() ?: return
+            if (utilsClass == null) return
 
             val method = runCatching {
                 utilsClass.getDeclaredMethod("avoidAsPossible", Rect::class.java, Rect::class.java, Rect::class.java)
@@ -2582,7 +2638,7 @@ class FlymeFreeformController(
                         // Deliberately independent of the Flyme-style master switch: 「禁止小窗偏移」
                         // is about HyperOS's own 错开 behaviour, so it must also work while the module
                         // is not taking the 小窗 over at all (user report: 不开 Flyme 小窗时开关不生效).
-                        val snap = RemotePrefs.read(prefs)
+                        val snap = readPrefs(prefs)
                         if (!snap.flymeFreeformNoOffset && !avoidOffsetSuppressionActive()) return@intercept chain.proceed()
                         logOffsetSkipped(chain.args)
                         null
@@ -2619,11 +2675,8 @@ class FlymeFreeformController(
             module: XposedModule,
             prefs: SharedPreferences,
             classLoader: ClassLoader,
+            utilsClass: Class<*>?,
         ) {
-            val utilsClass = runCatching {
-                classLoader.loadClass("android.util.MiuiMultiWindowUtils")
-            }.getOrNull()
-
             var rectHooks = 0
             var rectFailed = 0
             utilsClass?.declaredMethods?.filter {
@@ -2639,7 +2692,7 @@ class FlymeFreeformController(
                             try {
                                 val result = chain.proceed()
                                 if (depth > 1) return@intercept result
-                                val snap = RemotePrefs.read(prefs)
+                                val snap = readPrefs(prefs)
                                 // 总开关只管"模块要不要接管小窗"；**居中的开关现在只管横向**
                                 // （用户 2026-10-11：「居中仅为横方向居中，竖方向默认居中但可以上下位置调整」），
                                 // 所以这里不再要求 `flymeFreeformCenter` —— 否则关掉居中，上下滑杆也跟着失效。
@@ -2690,7 +2743,7 @@ class FlymeFreeformController(
                         .setId("bubbledrawer.freeform.interact.${m.name}")
                         .intercept { chain ->
                             val result = chain.proceed()
-                            val snap = RemotePrefs.read(prefs)
+                            val snap = readPrefs(prefs)
                             if (snap.flymeFreeformEnabled && snap.flymeFreeformCenter && result is Rect && !result.isEmpty) {
                                 // The window being placed, so that (a) the avoid step never dodges it
                                 // and (b) the scale the module's own hook last gave the ROM is
@@ -2724,7 +2777,7 @@ class FlymeFreeformController(
                         .setId("bubbledrawer.freeform.mini.getRestoredBounds")
                         .intercept { chain ->
                             val result = chain.proceed()
-                            val snap = RemotePrefs.read(prefs)
+                            val snap = readPrefs(prefs)
                             if (snap.flymeFreeformEnabled && snap.flymeFreeformCenter) {
                                 val rect = chain.args[1] as? Rect
                                 if (rect != null && !rect.isEmpty) {
@@ -2811,7 +2864,7 @@ class FlymeFreeformController(
                     .setId("bubbledrawer.freeform.restore_avoid")
                     .intercept { chain ->
                         val rect = chain.args.getOrNull(1) as? Rect
-                        val snap = RemotePrefs.read(prefs)
+                        val snap = readPrefs(prefs)
                         if (rect != null && snap.flymeFreeformEnabled && snap.flymeFreeformCenter &&
                             centeredRectModuleDecided && isFreshlyCentered(rect)
                         ) {
@@ -3408,37 +3461,12 @@ class FlymeFreeformController(
             }
         }
 
-        private fun hookTopCaptionMove(
-            module: XposedModule,
-            classLoader: ClassLoader,
-        ) {
-            val moveHandlerClass = runCatching {
-                classLoader.loadClass("com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeMoveHandler")
-            }.getOrNull() ?: return
-
-            moveHandlerClass.declaredMethods.filter {
-                it.name == "handleMotionEvents" && it.parameterCount == 8
-            }.forEach { m ->
-                runCatching {
-                    module.hook(m)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .setId("bubbledrawer.freeform.top_caption_move")
-                        .intercept { chain ->
-                            chain.proceed()
-                        }
-                }
-            }
-            log("HOOK_INSTALLED_MiuiFreeformModeMoveHandler.handleMotionEvents")
-        }
-
         private fun hookBottomCaptionGestures(
             module: XposedModule,
             prefs: SharedPreferences,
-            classLoader: ClassLoader,
+            moveHandlerClass: Class<*>?,
         ) {
-            val moveHandlerClass = runCatching {
-                classLoader.loadClass("com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeMoveHandler")
-            }.getOrNull() ?: return
+            if (moveHandlerClass == null) return
 
             val method = moveHandlerClass.declaredMethods.firstOrNull {
                 it.name == "onBottomCaptionHandleMotionEvents" && it.parameterCount == 5
@@ -3448,7 +3476,7 @@ class FlymeFreeformController(
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .setId("bubbledrawer.freeform.bottom_caption_gesture")
                 .intercept { chain ->
-                    val snap = RemotePrefs.read(prefs)
+                    val snap = readPrefs(prefs)
                     if (!snap.flymeFreeformEnabled) {
                         return@intercept chain.proceed()
                     }
@@ -3540,7 +3568,7 @@ class FlymeFreeformController(
                             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                             .setId("bubbledrawer.freeform.mini_touch_events")
                             .intercept { chain ->
-                                val snap = RemotePrefs.read(prefs)
+                                val snap = readPrefs(prefs)
                                 val ev = chain.args[0] as? MotionEvent
                                 val taskInfo = chain.args[2]
 
@@ -3548,13 +3576,8 @@ class FlymeFreeformController(
                                     return@intercept chain.proceed()
                                 }
 
-                                val isMini = runCatching {
-                                    taskInfo.javaClass.getMethod("isMiniState").invoke(taskInfo) as? Boolean
-                                }.getOrNull() == true
-
-                                val taskId = runCatching {
-                                    (taskInfo.javaClass.getMethod("getTaskId").invoke(taskInfo) as? Number)?.toInt()
-                                }.getOrNull() ?: -1
+                                val isMini = FreeformTask.isMini(taskInfo)
+                                val taskId = FreeformTask.taskId(taskInfo)
 
                                 if (!isMini || taskId <= 0) {
                                     pendingLongPressRunnable?.let { instance?.handler?.removeCallbacks(it) }
@@ -3944,11 +3967,8 @@ class FlymeFreeformController(
         private fun hookHomeKeepFreeform(
             module: XposedModule,
             prefs: SharedPreferences,
-            classLoader: ClassLoader,
+            cls: Class<*>?,
         ) {
-            val cls = runCatching {
-                classLoader.loadClass("com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeController")
-            }.getOrNull()
             if (cls == null) {
                 log("HOME_KEEP_HOOK_UNAVAILABLE reason=class")
                 return
@@ -3966,7 +3986,7 @@ class FlymeFreeformController(
                             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                             .setId("bubbledrawer.freeform.home_keep.${method.name}")
                             .intercept { chain ->
-                                if (!RemotePrefs.read(prefs).homeKeepFreeform) return@intercept chain.proceed()
+                                if (!readPrefs(prefs).homeKeepFreeform) return@intercept chain.proceed()
                                 log("FREEFORM_HOME_KEEP_SKIPPED via=${method.name}")
                                 null
                             }

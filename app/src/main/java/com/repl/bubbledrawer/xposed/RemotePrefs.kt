@@ -584,6 +584,38 @@ object RemotePrefs {
             jumpListRaw = snap.lightOpenJumpList,
         )
 
+    /** 仅读取轻量打开相关的 9 个键，避免热路径读取全部 ~70 个键及解码无关列表。 */
+    fun readLightOpen(sp: SharedPreferences?): com.repl.bubbledrawer.lightopen.LightOpenSettings {
+        if (sp == null) {
+            return com.repl.bubbledrawer.lightopen.LightOpen.from(
+                enabled = DEFAULT_LIGHT_OPEN_ENABLED,
+                notificationPortrait = DEFAULT_LIGHT_OPEN_NOTIF_PORTRAIT,
+                notificationLandscape = DEFAULT_LIGHT_OPEN_NOTIF_LANDSCAPE,
+                controlCenter = DEFAULT_LIGHT_OPEN_CONTROL_CENTER,
+                shareToApp = DEFAULT_LIGHT_OPEN_SHARE,
+                textAction = DEFAULT_LIGHT_OPEN_TEXT,
+                appJump = DEFAULT_LIGHT_OPEN_JUMP,
+                jumpMode = DEFAULT_LIGHT_OPEN_JUMP_MODE,
+                jumpListRaw = DEFAULT_LIGHT_OPEN_JUMP_LIST,
+            )
+        }
+        return com.repl.bubbledrawer.lightopen.LightOpen.from(
+            enabled = sp.getBoolean(KEY_LIGHT_OPEN_ENABLED, DEFAULT_LIGHT_OPEN_ENABLED),
+            notificationPortrait = sp.getBoolean(KEY_LIGHT_OPEN_NOTIF_PORTRAIT, DEFAULT_LIGHT_OPEN_NOTIF_PORTRAIT),
+            notificationLandscape = sp.getBoolean(KEY_LIGHT_OPEN_NOTIF_LANDSCAPE, DEFAULT_LIGHT_OPEN_NOTIF_LANDSCAPE),
+            controlCenter = sp.getBoolean(KEY_LIGHT_OPEN_CONTROL_CENTER, DEFAULT_LIGHT_OPEN_CONTROL_CENTER),
+            shareToApp = sp.getBoolean(KEY_LIGHT_OPEN_SHARE, DEFAULT_LIGHT_OPEN_SHARE),
+            textAction = sp.getBoolean(KEY_LIGHT_OPEN_TEXT, DEFAULT_LIGHT_OPEN_TEXT),
+            appJump = sp.getBoolean(KEY_LIGHT_OPEN_JUMP, DEFAULT_LIGHT_OPEN_JUMP),
+            jumpMode = sp.getInt(KEY_LIGHT_OPEN_JUMP_MODE, DEFAULT_LIGHT_OPEN_JUMP_MODE)
+                .coerceIn(
+                    com.repl.bubbledrawer.lightopen.LightOpen.MODE_WHITE,
+                    com.repl.bubbledrawer.lightopen.LightOpen.MODE_BLACK,
+                ),
+            jumpListRaw = sp.getString(KEY_LIGHT_OPEN_JUMP_LIST, DEFAULT_LIGHT_OPEN_JUMP_LIST).orEmpty(),
+        )
+    }
+
     fun enabledFor(side: com.repl.bubbledrawer.gesture.SpySide): (Snapshot) -> Boolean = { snap ->
         snap.enabled && when (side) {
             com.repl.bubbledrawer.gesture.SpySide.LEFT -> snap.left

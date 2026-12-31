@@ -19,20 +19,17 @@ class BayesModel {
         const val FEATURE_COUNT = 5
         const val TOTAL_SLOTS = 144
 
-        /** Converts timestamp to time slot (0..143, 10 min per slot) verbatim `AbstractC11279f.m38454e`. */
-        fun timeSlotOf(timestamp: Long): Int {
-            val calendar = Calendar.getInstance()
+        private val calendarLocal = object : ThreadLocal<Calendar>() {
+            override fun initialValue(): Calendar = Calendar.getInstance()
+        }
+
+        private fun slotAndDayOf(timestamp: Long): Pair<Int, Int> {
+            val calendar = calendarLocal.get() ?: Calendar.getInstance()
             calendar.timeInMillis = timestamp
             val hour = calendar.get(Calendar.HOUR_OF_DAY)
             val minute = calendar.get(Calendar.MINUTE)
-            return (minute / 10) + (hour * 6)
-        }
-
-        /** Converts timestamp to day of week (0..6, Monday to Sunday) verbatim `AbstractC11279f.m38450a`. */
-        fun dayOfWeekOf(timestamp: Long): Int {
-            val calendar = Calendar.getInstance()
-            calendar.timeInMillis = timestamp
-            return when (calendar.get(Calendar.DAY_OF_WEEK)) {
+            val slot = (minute / 10) + (hour * 6)
+            val dow = when (calendar.get(Calendar.DAY_OF_WEEK)) {
                 Calendar.MONDAY -> 0
                 Calendar.TUESDAY -> 1
                 Calendar.WEDNESDAY -> 2
@@ -42,7 +39,14 @@ class BayesModel {
                 Calendar.SUNDAY -> 6
                 else -> 0
             }
+            return slot to dow
         }
+
+        /** Converts timestamp to time slot (0..143, 10 min per slot) verbatim `AbstractC11279f.m38454e`. */
+        fun timeSlotOf(timestamp: Long): Int = slotAndDayOf(timestamp).first
+
+        /** Converts timestamp to day of week (0..6, Monday to Sunday) verbatim `AbstractC11279f.m38450a`. */
+        fun dayOfWeekOf(timestamp: Long): Int = slotAndDayOf(timestamp).second
     }
 
     private var totalSamples: Int = 0
@@ -81,12 +85,13 @@ class BayesModel {
         timestamp: Long,
         targetApp: String,
     ) {
+        val (slot, dow) = slotAndDayOf(timestamp)
         val features = listOf(
             prev2,
             prev1,
             network,
-            timeSlotOf(timestamp).toString(),
-            dayOfWeekOf(timestamp).toString(),
+            slot.toString(),
+            dow.toString(),
         )
         recordFeatures(features, targetApp)
     }
@@ -142,15 +147,15 @@ class BayesModel {
     ): List<String> {
         if (totalSamples < 1 || appFeatureCounts.isEmpty()) return emptyList()
 
+        val (slot, dow) = slotAndDayOf(timestamp)
         val features = listOf(
             prev2,
             prev1,
             network,
-            timeSlotOf(timestamp).toString(),
-            dayOfWeekOf(timestamp).toString(),
+            slot.toString(),
+            dow.toString(),
         )
 
-        val slot = features[3].toIntOrNull() ?: 0
         val slotPrev = ((slot - 1 + TOTAL_SLOTS) % TOTAL_SLOTS).toString()
         val slotNext = ((slot + 1) % TOTAL_SLOTS).toString()
         val slotCurr = slot.toString()

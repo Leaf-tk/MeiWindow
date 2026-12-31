@@ -73,4 +73,29 @@ class ShortcutBridgeTest {
         // 时钟前进后不会与同一序号的历史会话撞上。
         assertTrue(ids.none { it == ShortcutBridge.nextScanId(now = 1_001L) })
     }
+
+    @Test
+    fun shortcutProgressAddTotalThrottlesAndForcesFinalEmit() {
+        var now = 100L
+        val events = mutableListOf<Pair<Int, Int>>()
+        val progress = ShortcutRepository.ShortcutProgress(
+            callback = { done, total -> events.add(done to total) },
+            initialTotal = 2,
+            clock = { now },
+            minEmitIntervalMs = 48L,
+        )
+
+        progress.addTotal(10) // total = 12
+        progress.step()       // t=100 -> emit (1, 12)
+        now = 120L
+        progress.step()       // throttled
+        now = 147L
+        progress.step()       // still throttled
+        now = 148L
+        progress.step()       // emit (4, 12)
+        now = 150L
+        progress.setDone(15)  // force emit (15, 15)
+
+        assertEquals(listOf(1 to 12, 4 to 12, 15 to 15), events)
+    }
 }

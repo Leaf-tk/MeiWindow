@@ -60,6 +60,38 @@ class LauncherMonitorRegion(
 ) {
     private var loader: ClassLoader? = null
 
+    private val prefsCache = RemotePrefsCache(prefs)
+
+    @Volatile
+    private var cachedBootCount = -1
+
+    private val txSetInputWindowInfoMethod: Method? by lazy {
+        runCatching {
+            val handleClass = Class.forName("android.view.InputWindowHandle")
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setInputWindowInfo",
+                SurfaceControl::class.java,
+                handleClass,
+            )
+        }.getOrNull()
+    }
+
+    private val txSetCropMethod: Method? by lazy {
+        runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setCrop",
+                SurfaceControl::class.java,
+                Rect::class.java,
+            )
+        }.getOrNull()
+    }
+
+    private val txApplySyncMethod: Method? by lazy {
+        runCatching {
+            SurfaceControl.Transaction::class.java.getMethod("apply", Boolean::class.javaPrimitiveType)
+        }.getOrNull()
+    }
+
     /** 最近一次捕获到的 `InputManagerService` 实例（从 `monitorGestureInput` 或 `pilferPointers` 拿到）。 */
     @Volatile
     private var imsInstance: Any? = null
@@ -116,6 +148,7 @@ class LauncherMonitorRegion(
     fun dispose() {
         disposed = true
         handler.removeCallbacksAndMessages(null)
+        prefsCache.close()
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
         val ctx = imsInstance?.let { readField(it, "mContext") as? Context } ?: systemContext()
         // 先把 SurfaceControl 上的裁剪还回去，再写状态。只写状态不还原的话，模块被禁用/热重载后
@@ -182,7 +215,7 @@ class LauncherMonitorRegion(
                     }
                     val crop = runCatching {
                         val ctx = imsInstance?.let { readField(it, "mContext") as? Context } ?: systemContext()
-                        computeSwipeUpCrop(displayMetrics(ctx), RemotePrefs.read(prefs))
+                        computeSwipeUpCrop(displayMetrics(ctx), prefsCache.get())
                     }.getOrNull() ?: return@intercept chain.proceed()
                     val previous = initialCrop.get()
                     initialCrop.set(InitialCrop(surface, crop))
@@ -346,7 +379,7 @@ class LauncherMonitorRegion(
         }
         val ctx = (readField(ims, "mContext") as? Context) ?: systemContext()
         val geometry = displayMetrics(ctx)
-        val crop = if (forceClear) null else computeSwipeUpCrop(geometry, RemotePrefs.read(prefs))
+        val crop = if (forceClear) null else computeSwipeUpCrop(geometry, prefsCache.get())
         var applied = true
         var found = false
         val signatures = mutableListOf<String>()
@@ -384,9 +417,9 @@ class LauncherMonitorRegion(
         lastAppliedSignature = if (found && applied) signatures.joinToString(";") else null
         val active = found && applied && crop != null && geometry != null
         val state = if (active) {
-            val boot = runCatching {
+            val boot = cachedBootCount.takeIf { it >= 0 } ?: runCatching {
                 android.provider.Settings.Global.getInt(ctx!!.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
-            }.getOrDefault(-1)
+            }.getOrDefault(-1).also { if (it >= 0) cachedBootCount = it }
             ArbiterCropState(boot, SystemClock.uptimeMillis(), geometry.width, geometry.height,
                 geometry.rotation, crop.left, crop.right)
         } else null
@@ -446,24 +479,15 @@ class LauncherMonitorRegion(
     }
 
     private fun setSurfaceCrop(surface: SurfaceControl, handle: Any, crop: Rect?): Boolean = runCatching {
-        val handleClass = Class.forName("android.view.InputWindowHandle")
-        val setInfo = SurfaceControl.Transaction::class.java.getMethod(
-            "setInputWindowInfo",
-            SurfaceControl::class.java,
-            handleClass,
-        )
-        val setCrop: Method = SurfaceControl.Transaction::class.java.getMethod(
-            "setCrop",
-            SurfaceControl::class.java,
-            Rect::class.java,
-        )
+        val setInfo = txSetInputWindowInfoMethod ?: error("setInputWindowInfo unavailable")
+        val setCrop = txSetCropMethod ?: error("setCrop unavailable")
+        val applySync = txApplySyncMethod ?: error("apply(boolean) unavailable")
         SurfaceControl.Transaction().use { transaction ->
             setInfo.invoke(transaction, surface, handle)
             setCrop.invoke(transaction, surface, crop)
             // apply() merely queues the transaction. Acknowledge only after its synchronous
             // form returns; verified in this ROM's framework.jar Transaction.apply(boolean).
-            SurfaceControl.Transaction::class.java.getMethod("apply", Boolean::class.javaPrimitiveType)
-                .invoke(transaction, true)
+            applySync.invoke(transaction, true)
         }
         true
     }.getOrElse {

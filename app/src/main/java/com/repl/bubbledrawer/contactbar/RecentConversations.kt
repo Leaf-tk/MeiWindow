@@ -375,6 +375,11 @@ class RecentConversations(
         }.getOrNull()
     }
 
+    /** `PendingIntent.getIntent()`（@hide，缓存避免每条通知反射查找）。 */
+    private val pendingIntentGetIntent: java.lang.reflect.Method? by lazy {
+        runCatching { PendingIntent::class.java.getMethod("getIntent") }.getOrNull()
+    }
+
     private fun toConversation(entry: Any): Conversation? {
         val sbn = member(entry, "getSbn", "mSbn") as? StatusBarNotification ?: return null
         val pkg = (runCatching { sbn.javaClass.getMethod("getOrigPackageName").invoke(sbn) as? String }.getOrNull())
@@ -445,7 +450,7 @@ class RecentConversations(
             // the PendingIntent itself has been cancelled along with the notification.
             // `PendingIntent.getIntent()` is hidden in the current SDK, hence reflection.
             launchIntent = runCatching {
-                PendingIntent::class.java.getMethod("getIntent").invoke(pi) as? Intent
+                pendingIntentGetIntent?.invoke(pi) as? Intent
             }.getOrNull(),
             userId = notificationUserId(sbn),
             label = label,
@@ -586,7 +591,11 @@ class RecentConversations(
          * Hook the one `NotifPipeline` instance of this process. Called before the bar exists, so
          * the captured reference is kept statically and read on demand.
          */
-        fun installHooks(module: XposedModule, classLoader: ClassLoader) {
+        fun installHooks(
+            module: XposedModule,
+            classLoader: ClassLoader,
+            tryAcquireNow: Boolean = true,
+        ) {
             moduleRef = module
             val pipelineClass = runCatching {
                 classLoader.loadClass("com.android.systemui.statusbar.notification.collection.NotifPipeline")
@@ -611,19 +620,16 @@ class RecentConversations(
                             if (instance != null) {
                                 pipelineRef = instance
                                 attachListener(instance)
+                                Handler(Looper.getMainLooper()).post { onChanged?.invoke() }
                             }
                             result
                         }
                 }
             }
-            // A hot reload happens long after SystemUI built its object graph, so the constructor
-            // hook above never fires — pull the same singleton out of the Dagger component instead
-            // (`SystemUIAppComponentFactoryBase.systemUIInitializer` → `getSysUIComponent()` →
-            // `ReferenceSysUIComponentImpl.notifPipelineProvider`, verified in the device dump).
-            //
-            // **主线程是硬要求**：`addCollectionListener` 在热重载线程上抛 `InvocationTargetException`
-            // （2026-10-11 设备实测：LSPosed 的 25978 线程装不上，而历史上每一次成功安装都发生在主线程
-            // ——`install()` 就是主线程调的）。所以构造 hook 在这里装，碰 pipeline 的部分发到主线程。
+            if (!tryAcquireNow) {
+                module.log(Log.INFO, TAG, "CONTACT_BAR_HOOKS_INSTALLED pipeline=${pipelineRef != null}", null)
+                return
+            }
             val finish = Runnable {
                 if (pipelineRef == null) acquirePipeline(classLoader)
                 module.log(Log.INFO, TAG, "CONTACT_BAR_HOOKS_INSTALLED pipeline=${pipelineRef != null}", null)

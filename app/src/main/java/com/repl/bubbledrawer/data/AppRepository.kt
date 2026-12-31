@@ -45,6 +45,57 @@ import kotlinx.coroutines.withContext
 object MultiUserHelper {
     private const val TAG = "MeiWindow_MultiUser"
 
+    private val ipmService: Any? by lazy {
+        runCatching {
+            val atCls = Class.forName("android.app.ActivityThread")
+            atCls.getMethod("getPackageManager").invoke(null)
+        }.getOrNull()
+    }
+
+    private val ipmQueryIntentActivitiesMethod: java.lang.reflect.Method? by lazy {
+        ipmService?.javaClass?.methods?.firstOrNull { m ->
+            m.name == "queryIntentActivities" && m.parameterTypes.size == 4 &&
+                m.parameterTypes[0] == Intent::class.java &&
+                m.parameterTypes[3] == Int::class.javaPrimitiveType
+        }
+    }
+
+    private val ipmGetPackageInfoMethod: java.lang.reflect.Method? by lazy {
+        ipmService?.javaClass?.methods?.firstOrNull { m ->
+            m.name == "getPackageInfo" && m.parameterTypes.size == 3 &&
+                m.parameterTypes[0] == String::class.java &&
+                m.parameterTypes[2] == Int::class.javaPrimitiveType
+        }
+    }
+
+    @Volatile
+    private var pmQueryAsUserMethod: java.lang.reflect.Method? = null
+
+    @Volatile
+    private var pmGetPackageInfoAsUserMethod: java.lang.reflect.Method? = null
+
+    @Volatile
+    private var pmMethodsResolved = false
+
+    private fun ensurePmMethods(pm: PackageManager) {
+        if (pmMethodsResolved) return
+        synchronized(this) {
+            if (pmMethodsResolved) return
+            val methods = pm.javaClass.methods
+            pmQueryAsUserMethod = methods.firstOrNull { m ->
+                m.name == "queryIntentActivitiesAsUser" && m.parameterTypes.size == 3 &&
+                    m.parameterTypes[0] == Intent::class.java &&
+                    m.parameterTypes[2] == Int::class.javaPrimitiveType
+            }
+            pmGetPackageInfoAsUserMethod = methods.firstOrNull { m ->
+                m.name == "getPackageInfoAsUser" && m.parameterTypes.size == 3 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    m.parameterTypes[2] == Int::class.javaPrimitiveType
+            }
+            pmMethodsResolved = true
+        }
+    }
+
     /** Returns the user ID (identifier) for a [UserHandle], default 0. */
     fun getUserId(user: UserHandle): Int {
         return runCatching {
@@ -181,23 +232,14 @@ object MultiUserHelper {
 
         // 1. Primary: ActivityThread.getPackageManager().queryIntentActivities(Intent, String, long/int, int)
         runCatching {
-            val atCls = Class.forName("android.app.ActivityThread")
-            val getPm = atCls.getMethod("getPackageManager")
-            val ipm = getPm.invoke(null) ?: return@runCatching
-            for (m in ipm.javaClass.methods) {
-                if (m.name == "queryIntentActivities") {
-                    val ptypes = m.parameterTypes
-                    // (Intent, String, long/int, int)
-                    if (ptypes.size == 4 && ptypes[0] == Intent::class.java && ptypes[3] == Int::class.javaPrimitiveType) {
-                        val flagArg: Any = if (ptypes[2] == Long::class.javaPrimitiveType) 0L else 0
-                        val res = m.invoke(ipm, intent, null, flagArg, userId)
-                        val list = extractList<ResolveInfo>(res)
-                        if (!list.isNullOrEmpty()) {
-                            Log.i(TAG, "IPackageManager resolved ${list.size} activities for user $userId")
-                            return list
-                        }
-                    }
-                }
+            val ipm = ipmService ?: return@runCatching
+            val m = ipmQueryIntentActivitiesMethod ?: return@runCatching
+            val flagArg: Any = if (m.parameterTypes[2] == Long::class.javaPrimitiveType) 0L else 0
+            val res = m.invoke(ipm, intent, null, flagArg, userId)
+            val list = extractList<ResolveInfo>(res)
+            if (!list.isNullOrEmpty()) {
+                Log.i(TAG, "IPackageManager resolved ${list.size} activities for user $userId")
+                return list
             }
         }.onFailure { Log.d(TAG, "IPackageManager queryIntentActivities failed for user $userId: ${it.message}") }
 
@@ -222,18 +264,13 @@ object MultiUserHelper {
 
         // 3. Fallback: PackageManager.queryIntentActivitiesAsUser
         val pm = context.packageManager
+        ensurePmMethods(pm)
         runCatching {
-            for (m in pm.javaClass.methods) {
-                if (m.name == "queryIntentActivitiesAsUser") {
-                    val ptypes = m.parameterTypes
-                    if (ptypes.size == 3 && ptypes[0] == Intent::class.java && ptypes[2] == Int::class.javaPrimitiveType) {
-                        val flagArg: Any = if (ptypes[1] == Long::class.javaPrimitiveType) 0L else 0
-                        val res = m.invoke(pm, intent, flagArg, userId) as? List<*>
-                        val list = res?.filterIsInstance<ResolveInfo>()
-                        if (!list.isNullOrEmpty()) return list
-                    }
-                }
-            }
+            val m = pmQueryAsUserMethod ?: return@runCatching
+            val flagArg: Any = if (m.parameterTypes[1] == Long::class.javaPrimitiveType) 0L else 0
+            val res = m.invoke(pm, intent, flagArg, userId) as? List<*>
+            val list = res?.filterIsInstance<ResolveInfo>()
+            if (!list.isNullOrEmpty()) return list
         }
 
         return emptyList()
@@ -245,37 +282,22 @@ object MultiUserHelper {
     fun isPackageInstalledForUser(context: Context, packageName: String, userId: Int): Boolean {
         // 1. IPackageManager.getPackageInfo
         val okFromIpm = runCatching {
-            val atCls = Class.forName("android.app.ActivityThread")
-            val getPm = atCls.getMethod("getPackageManager")
-            val ipm = getPm.invoke(null) ?: return@runCatching false
-            for (m in ipm.javaClass.methods) {
-                if (m.name == "getPackageInfo") {
-                    val ptypes = m.parameterTypes
-                    if (ptypes.size == 3 && ptypes[0] == String::class.java && ptypes[2] == Int::class.javaPrimitiveType) {
-                        val flagArg: Any = if (ptypes[1] == Long::class.javaPrimitiveType) 0L else 0
-                        val pi = m.invoke(ipm, packageName, flagArg, userId)
-                        if (pi is PackageInfo) return@runCatching pi.applicationInfo?.isAvailable() == true
-                    }
-                }
-            }
-            false
+            val ipm = ipmService ?: return@runCatching false
+            val m = ipmGetPackageInfoMethod ?: return@runCatching false
+            val flagArg: Any = if (m.parameterTypes[1] == Long::class.javaPrimitiveType) 0L else 0
+            val pi = m.invoke(ipm, packageName, flagArg, userId)
+            pi is PackageInfo && pi.applicationInfo?.isAvailable() == true
         }.getOrDefault(false)
         if (okFromIpm) return true
 
         // 2. PackageManager.getPackageInfoAsUser
         val pm = context.packageManager
+        ensurePmMethods(pm)
         val okFromPm = runCatching {
-            for (m in pm.javaClass.methods) {
-                if (m.name == "getPackageInfoAsUser") {
-                    val ptypes = m.parameterTypes
-                    if (ptypes.size == 3 && ptypes[0] == String::class.java && ptypes[2] == Int::class.javaPrimitiveType) {
-                        val flagArg: Any = if (ptypes[1] == Long::class.javaPrimitiveType) 0L else 0
-                        val pi = m.invoke(pm, packageName, flagArg, userId)
-                        if (pi is PackageInfo) return@runCatching pi.applicationInfo?.isAvailable() == true
-                    }
-                }
-            }
-            false
+            val m = pmGetPackageInfoAsUserMethod ?: return@runCatching false
+            val flagArg: Any = if (m.parameterTypes[1] == Long::class.javaPrimitiveType) 0L else 0
+            val pi = m.invoke(pm, packageName, flagArg, userId)
+            pi is PackageInfo && pi.applicationInfo?.isAvailable() == true
         }.getOrDefault(false)
 
         return okFromPm
@@ -333,6 +355,10 @@ class AppRepository(
      * 预热到正确的缓存键上 —— 真正渲染时每个调用点还会再传一次当次的开关值。
      */
     private val cloneBadge: () -> Boolean = { RemotePrefs.DEFAULT_CLONE_BADGE },
+    /** 预热图标时的目标尺寸（dp），须与面板/管理页 [AppIcon] 像素尺寸一致。 */
+    private val iconDp: () -> Int = { RemotePrefs.DEFAULT_PANEL_ICON_DP },
+    /** 预热时优先加载的收藏应用列表。 */
+    private val priorityPins: () -> List<PinnedRef> = { emptyList() },
 ) {
 
     private val catalog = AppCatalogCache()
@@ -371,10 +397,11 @@ class AppRepository(
     suspend fun loadAll(): ImmutableList<BubbleApp> = withContext(Dispatchers.IO) {
         loadMutex.withLock {
             var sorted: ImmutableList<BubbleApp>
+            var locked: Boolean
             do {
                 val generation = catalog.snapshot.generation
                 // 必须在查询前取解锁状态，否则查询中途解锁会把直启子集标为完整清单。
-                val locked = !userUnlocked(context)
+                locked = !userUnlocked(context)
                 sorted = queryApps()
                 val packages = runCatching {
                     context.packageManager.getInstalledApplications(0)
@@ -385,15 +412,38 @@ class AppRepository(
                 val published = catalog.publish(generation, sorted, packages, locked)
             } while (!published)
 
-            // Pre-warm top 50 icons in background to eliminate scroll hitching.
-            CoroutineScope(Dispatchers.IO).launch {
-                val badge = cloneBadge()
-                val previewPx = (45 * context.resources.displayMetrics.density).toInt().coerceAtLeast(64)
-                for (app in sorted.take(50)) {
-                    AppIconCache.loadOrGet(context, app, previewPx, badge)
+            // Skip useless icon warm-up while locked; once unlocked, warm pinned + top icons at exact render px.
+            if (!locked && sorted.isNotEmpty()) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    val badge = cloneBadge()
+                    val previewPx = Math.round(iconDp() * context.resources.displayMetrics.density).coerceAtLeast(1)
+                    val pinnedRefs = runCatching { priorityPins() }.getOrDefault(emptyList())
+                    val byRef = sorted.associateBy { PinnedRef(it.packageName, it.userId) }
+                    val ordered = ArrayList<BubbleApp>(PREWARM_ICON_LIMIT)
+                    val seen = HashSet<PinnedRef>(PREWARM_ICON_LIMIT)
+                    for (ref in pinnedRefs) {
+                        val app = byRef[ref] ?: continue
+                        if (seen.add(ref)) ordered.add(app)
+                        if (ordered.size >= PREWARM_ICON_LIMIT) break
+                    }
+                    if (ordered.size < PREWARM_ICON_LIMIT) {
+                        for (app in sorted) {
+                            val ref = PinnedRef(app.packageName, app.userId)
+                            if (seen.add(ref)) ordered.add(app)
+                            if (ordered.size >= PREWARM_ICON_LIMIT) break
+                        }
+                    }
+                    prewarmIcons(ordered, previewPx, badge)
                 }
             }
             sorted
+        }
+    }
+
+    suspend fun prewarmIcons(apps: List<BubbleApp>, px: Int, badge: Boolean) = withContext(Dispatchers.IO) {
+        val safePx = px.coerceAtLeast(1)
+        for (app in apps) {
+            AppIconCache.loadOrGet(context, app, safePx, badge)
         }
     }
 
@@ -402,6 +452,7 @@ class AppRepository(
         val own = context.packageName
         val seenKeys = mutableSetOf<String>()
         val pm = context.packageManager
+        val usageCounts = LaunchCountStore.snapshot(context)
 
         // 1. Discover all active user IDs on device (0, 999, etc.)
         val userIds = MultiUserHelper.getAllUserIds(context).filterNot { userId ->
@@ -426,13 +477,16 @@ class AppRepository(
                     ?: runCatching { actInfo.loadLabel(pm).toString() }.getOrNull()
                     ?: runCatching { pm.getApplicationLabel(actInfo.applicationInfo).toString() }.getOrNull()
                     ?: pkg
+                val (sortKey, initials) = AppSortKey.compute(label)
 
                 allApps.add(
                     BubbleApp(
                         packageName = pkg,
                         label = label,
                         userId = userId,
-                        usageCount = LaunchCountStore.get(context, pkg, userId),
+                        usageCount = LaunchCountStore.get(usageCounts, pkg, userId),
+                        sortKey = sortKey,
+                        initials = initials,
                     )
                 )
             }
@@ -454,7 +508,9 @@ class AppRepository(
                                 packageName = app0.packageName,
                                 label = app0.label,
                                 userId = 999,
-                                usageCount = LaunchCountStore.get(context, app0.packageName, 999),
+                                usageCount = LaunchCountStore.get(usageCounts, app0.packageName, 999),
+                                sortKey = app0.sortKey,
+                                initials = app0.initials,
                             )
                         )
                     }
@@ -474,12 +530,15 @@ class AppRepository(
                 val key = "$pkg#0"
                 if (!seenKeys.add(key)) continue
                 val label = ri.loadLabel(pm).toString()
+                val (sortKey, initials) = AppSortKey.compute(label)
                 allApps.add(
                     BubbleApp(
                         packageName = pkg,
                         label = label,
                         userId = 0,
-                        usageCount = LaunchCountStore.get(context, pkg, 0),
+                        usageCount = LaunchCountStore.get(usageCounts, pkg, 0),
+                        sortKey = sortKey,
+                        initials = initials,
                     )
                 )
             }
@@ -507,6 +566,7 @@ class AppRepository(
 
     companion object {
         private const val TAG = "MeiWindow_AppRepo"
+        private const val PREWARM_ICON_LIMIT = 48
         private val iconCache = LruCache<String, Drawable>(128)
 
         private fun invalidateIcons(packages: Set<String>) {
@@ -675,6 +735,16 @@ class AppRepository(
 object LaunchCountStore {
     private const val PREFS = "usage"
     private const val KEY_PREFIX = "c_"
+
+    fun snapshot(context: Context): Map<String, *> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all
+
+    fun get(counts: Map<String, *>, pkg: String, userId: Int = 0): Int {
+        val key = if (userId == 0) pkg else "$pkg#$userId"
+        val value = (counts[KEY_PREFIX + key] as? Int)
+        if (value != null && value != -1) return value
+        return (counts[KEY_PREFIX + pkg] as? Int) ?: 0
+    }
 
     fun get(context: Context, pkg: String, userId: Int = 0): Int {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

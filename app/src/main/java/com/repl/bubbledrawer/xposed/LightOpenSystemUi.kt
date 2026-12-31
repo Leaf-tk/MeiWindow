@@ -150,6 +150,39 @@ class LightOpenSystemUi(
         }.getOrNull()
     }
 
+    private val pendingIntentGetIntentMethod: Method? by lazy {
+        runCatching {
+            PendingIntent::class.java.getMethod("getIntent")
+        }.getOrNull()
+    }
+
+    private val setFreeformAnimationMethod: Method? by lazy {
+        runCatching {
+            ActivityOptions::class.java.getMethod("setFreeformAnimation", Boolean::class.javaPrimitiveType)
+        }.getOrNull()
+    }
+
+    private val setPendingIntentLaunchFlagsMethod: Method? by lazy {
+        runCatching {
+            ActivityOptions::class.java.getMethod("setPendingIntentLaunchFlags", Int::class.javaPrimitiveType)
+        }.getOrNull()
+    }
+
+    private val setPendingIntentBackgroundActivityStartModeMethod: Method? by lazy {
+        runCatching {
+            ActivityOptions::class.java.getMethod(
+                "setPendingIntentBackgroundActivityStartMode",
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+    }
+
+    fun dispose() {
+        watcher.close()
+        armed.set(null)
+        armClearHandler.removeCallbacksAndMessages(null)
+    }
+
     fun install(classLoader: ClassLoader) {
         loader = classLoader
         watcher.refresh()
@@ -289,21 +322,23 @@ class LightOpenSystemUi(
                     }
 
                     val innerIntent = runCatching {
-                        PendingIntent::class.java.getMethod("getIntent").invoke(pendingIntent) as? Intent
+                        pendingIntentGetIntentMethod?.invoke(pendingIntent) as? Intent
                     }.getOrNull()
                     val creator = runCatching { pendingIntent.creatorPackage }.getOrNull()
                     val innerPackage = innerIntent?.component?.packageName ?: innerIntent?.`package`
                     val fillInPackage = fillIn?.component?.packageName ?: fillIn?.`package`
                     val target = listOf(innerPackage, fillInPackage, creator)
                         .firstOrNull { it != null && it !in SYSTEM_PACKAGES }
-                    val kind = classifyLaunch()
+                        ?: return@intercept chain.proceed()
+                    val stack = Throwable().stackTrace
+                    val kind = classifyLaunch(stack)
                     val decision = decideLaunch(settings, kind, target, context)
                     module.log(
                         Log.INFO,
                         TAG,
                         "LIGHT_OPEN_SEND_CALL name=${candidate.name} n=${candidate.parameterCount} kind=$kind target=$target " +
                             "inner=$innerPackage fillIn=$fillInPackage creator=$creator decision=$decision " +
-                            "bundleIndex=$bundleIndex stack=${stackSummary()}",
+                            "bundleIndex=$bundleIndex stack=${stackSummary(stack)}",
                     )
                     if (decision != LightOpenDecision.FORCE_FREEFORM || target == null) {
                         return@intercept chain.proceed()
@@ -324,7 +359,7 @@ class LightOpenSystemUi(
     }
 
     /** 调用栈摘要（跳过我们自己和反射/框架的帧），用于定位"到底是谁在发起这次启动"。 */
-    private fun stackSummary(): String = Throwable().stackTrace
+    private fun stackSummary(stack: Array<StackTraceElement>): String = stack
         .asSequence()
         .filterNot { frame ->
             val name = frame.className
@@ -359,15 +394,16 @@ class LightOpenSystemUi(
                     return@intercept chain.proceed()
                 }
                 val target = targetPackage(context, intent)
-                val kind = classifyLaunch()
-                val decision = decideLaunch(settings, kind, target, context)
-                // 只记"目标像一个真实应用"的启动：SystemUI 自己的窗口操作太多，全打会淹没日志。
+                // 只记"目标像一个真实应用"的启动：SystemUI 自己的窗口操作太多，先过滤再抓调用栈。
                 if (target == null || target in SYSTEM_PACKAGES) return@intercept chain.proceed()
+                val stack = Throwable().stackTrace
+                val kind = classifyLaunch(stack)
+                val decision = decideLaunch(settings, kind, target, context)
                 module.log(
                     Log.INFO,
                     TAG,
                     "LIGHT_OPEN_CONTEXT_LAUNCH_ENTER kind=$kind target=$target decision=$decision " +
-                        "options=${chain.args.getOrNull(1) != null} stack=${stackSummary()}",
+                        "options=${chain.args.getOrNull(1) != null} stack=${stackSummary(stack)}",
                 )
                 if (decision != LightOpenDecision.FORCE_FREEFORM) {
                     return@intercept chain.proceed()
@@ -443,7 +479,7 @@ class LightOpenSystemUi(
             .intercept { chain ->
                 val settings = watcher.current()
                 if (!settings.enabled) return@intercept chain.proceed()
-                if (isRomMiniWindowLaunch()) {
+                if (isRomMiniWindowLaunch(Throwable().stackTrace)) {
                     module.log(Log.INFO, TAG, "LIGHT_OPEN_SKIP_MINI_WINDOW source=notifPublic")
                     return@intercept chain.proceed()
                 }
@@ -756,7 +792,7 @@ class LightOpenSystemUi(
         val target = targetPackage(context, intent)
         // 同一个 API 既被控制中心磁贴用、也被灵动岛/焦点通知用（真机取证：插件 dex 里
         // `miui.systemui.util.FocusNotificationUtil` 与各 `*Tile` 都调它），靠调用栈区分是谁发起的。
-        val kind = classifyLaunch()
+        val kind = classifyLaunch(Throwable().stackTrace)
         val keyguardLocked = if (kind == LaunchKind.UNKNOWN) false else keyguardBlocked(context)
         val decision = when (kind) {
             LaunchKind.NOTIFICATION ->
@@ -789,11 +825,11 @@ class LightOpenSystemUi(
      * 但"点通知"和"长按磁贴"要用两套不同的规则，只能看是谁调的。
      * 通知优先（灵动岛/焦点通知的类名更容易识别），磁贴作为兜底。
      */
-    private fun classifyLaunch(): LaunchKind {
+    private fun classifyLaunch(stack: Array<StackTraceElement>): LaunchKind {
         // ROM 自己的下拉小窗路径（拖拽控制器 / AppMiniWindowManagerImpl）不参与我们的规则。
-        if (isRomMiniWindowLaunch()) return LaunchKind.UNKNOWN
+        if (isRomMiniWindowLaunch(stack)) return LaunchKind.UNKNOWN
         var kind = LaunchKind.UNKNOWN
-        for (frame in Throwable().stackTrace) {
+        for (frame in stack) {
             val name = frame.className
             if (name.contains("FocusNotification") || name.contains("miui.systemui.notification") ||
                 name.contains("DynamicIsland") || name.contains("dynamicisland") ||
@@ -822,7 +858,7 @@ class LightOpenSystemUi(
         // `pkg=com.android.systemui uid=10231`，因为 SystemUI 是普通应用 uid，按 uid 过滤挡不住），
         // 所以 creator 不能直接当"通知属于谁"，要退回它包着的那个真实 Intent（`pi.getIntent()`，@hide）。
         val innerIntent = runCatching {
-            PendingIntent::class.java.getMethod("getIntent").invoke(pendingIntent) as? Intent
+            pendingIntentGetIntentMethod?.invoke(pendingIntent) as? Intent
         }.getOrNull()
         val innerPackage = innerIntent?.component?.packageName ?: innerIntent?.`package`
         val packageName = creatorPackage?.takeIf { it !in SYSTEM_PACKAGES }
@@ -872,12 +908,11 @@ class LightOpenSystemUi(
             .setId("bubbledrawer.lightopen.options")
             .intercept { chain ->
                 // 下拉小窗的 options 由 ROM 自己造，绝不能拿通知点击的 bundle 去覆盖（即便是残留上膛）。
-                if (isRomMiniWindowLaunch()) {
-                    armed.set(null)
+                val pending = armed.getAndSet(null) ?: return@intercept chain.proceed()
+                if (isRomMiniWindowLaunch(Throwable().stackTrace)) {
                     module.log(Log.INFO, TAG, "LIGHT_OPEN_OPTIONS_SKIP_MINI_WINDOW")
                     return@intercept chain.proceed()
                 }
-                val pending = armed.getAndSet(null) ?: return@intercept chain.proceed()
                 val now = SystemClock.uptimeMillis()
                 if (now > pending.expiresAtUptime) {
                     module.log(Log.INFO, TAG, "LIGHT_OPEN_OPTIONS_EXPIRED source=${pending.source} pkg=${pending.packageName}")
@@ -960,8 +995,8 @@ class LightOpenSystemUi(
      * 它有自己的动画与任务标志；我们的点击规则绝不能碰它（用户 2026-10-23 的反馈）。
      * 栈里出现这些帧就整条路径放行，连上膛都不做。
      */
-    private fun isRomMiniWindowLaunch(): Boolean = runCatching {
-        com.repl.bubbledrawer.lightopen.MiniWindowLaunch.isMiniWindowStack(Throwable().stackTrace)
+    private fun isRomMiniWindowLaunch(stack: Array<StackTraceElement>): Boolean = runCatching {
+        com.repl.bubbledrawer.lightopen.MiniWindowLaunch.isMiniWindowStack(stack)
     }.getOrDefault(false)
 
     private fun isPortrait(context: Context): Boolean =
@@ -1014,21 +1049,16 @@ class LightOpenSystemUi(
         // `setFreeformAnimation` / `setPendingIntentLaunchFlags` 都是 @hide（MIUI 自己在
         // AppMiniWindowManagerImpl 里也调它们）；模块编的是公开 SDK，所以反射调用，失败就退回默认。
         runCatching {
-            ActivityOptions::class.java.getMethod("setFreeformAnimation", Boolean::class.javaPrimitiveType)
-                .invoke(options, false)
+            setFreeformAnimationMethod?.invoke(options, false)
         }
         if (pendingIntentLaunch) {
             runCatching {
-                ActivityOptions::class.java
-                    .getMethod("setPendingIntentLaunchFlags", Int::class.javaPrimitiveType)
-                    .invoke(options, PENDING_INTENT_LAUNCH_FLAGS)
+                setPendingIntentLaunchFlagsMethod?.invoke(options, PENDING_INTENT_LAUNCH_FLAGS)
             }.onFailure {
                 module.log(Log.WARN, TAG, "LIGHT_OPEN_NO_PENDING_INTENT_FLAGS", it)
             }
             runCatching {
-                ActivityOptions::class.java
-                    .getMethod("setPendingIntentBackgroundActivityStartMode", Int::class.javaPrimitiveType)
-                    .invoke(options, 1)
+                setPendingIntentBackgroundActivityStartModeMethod?.invoke(options, 1)
             }
         }
         val bundle = runCatching { options.toBundle() }.getOrNull() ?: return null

@@ -201,14 +201,22 @@ class CornerInputMonitor(
     private fun refreshState() {
         deviceInteractive = runCatching { powerManager?.isInteractive != false }.getOrDefault(true)
         keyguardLocked = runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false)
-        bootCount = runCatching {
-            android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
-        }.getOrDefault(-1)
+        if (bootCount < 0) {
+            bootCount = runCatching {
+                android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+            }.getOrDefault(-1)
+        }
+        refreshArbiterCropState()
+    }
+
+    private fun refreshArbiterCropState() {
         arbiterCropState = runCatching {
-            ArbiterCropState.decode(android.provider.Settings.Global.getString(
-                context.contentResolver,
-                LauncherMonitorRegion.SETTING_ARBITER_CROP_STATE,
-            ))
+            ArbiterCropState.decode(
+                android.provider.Settings.Global.getString(
+                    context.contentResolver,
+                    LauncherMonitorRegion.SETTING_ARBITER_CROP_STATE,
+                ),
+            )
         }.getOrNull()
     }
 
@@ -256,11 +264,20 @@ class CornerInputMonitor(
      * freeform side uses (`MiuiFreeform.freeformTask`); `null` when unavailable, in which case
      * the rotation check alone decides.
      */
+    private val getWindowConfigurationMethod: Method? by lazy {
+        runCatching { Configuration::class.java.getMethod("getWindowConfiguration") }.getOrNull()
+    }
+
+    @Volatile
+    private var windowConfigBoundsMethod: Method? = null
+
     private fun liveConfigBounds(): Rect? = runCatching {
         val config = context.resources.configuration
-        val windowConfig = Configuration::class.java
-            .getMethod("getWindowConfiguration").invoke(config) ?: return null
-        windowConfig.javaClass.getMethod("getBounds").invoke(windowConfig) as? Rect
+        val windowConfig = getWindowConfigurationMethod?.invoke(config) ?: return null
+        val boundsMethod = windowConfigBoundsMethod ?: windowConfig.javaClass.getMethod("getBounds").also {
+            windowConfigBoundsMethod = it
+        }
+        boundsMethod.invoke(windowConfig) as? Rect
     }.getOrNull()
 
     /** True while the cached geometry still describes the display's current orientation. */
@@ -342,22 +359,28 @@ class CornerInputMonitor(
     @Volatile
     private var lastOwnInjectUptime = 0L
 
-    private val getViewRootImplMethod: Method =
+    private val getViewRootImplMethod: Method by lazy {
         View::class.java.getDeclaredMethod("getViewRootImpl").apply { isAccessible = true }
-    private val getInputTokenMethod: Method? = runCatching {
-        Class.forName("android.view.ViewRootImpl").getMethod("getInputToken")
-    }.getOrNull()
-    private val pilferPointersMethod: Method =
+    }
+    private val getInputTokenMethod: Method? by lazy {
+        runCatching {
+            Class.forName("android.view.ViewRootImpl").getMethod("getInputToken")
+        }.getOrNull()
+    }
+    private val pilferPointersMethod: Method by lazy {
         InputManager::class.java.getDeclaredMethod("pilferPointers", IBinder::class.java)
+    }
 
     /** InputManager.injectInputEvent(InputEvent, int) — @hide, INJECT_EVENTS (SystemUI holds it). */
-    private val injectInputEventMethod: Method? = runCatching {
-        InputManager::class.java.getMethod(
-            "injectInputEvent",
-            android.view.InputEvent::class.java,
-            Int::class.javaPrimitiveType,
-        )
-    }.getOrNull()
+    private val injectInputEventMethod: Method? by lazy {
+        runCatching {
+            InputManager::class.java.getMethod(
+                "injectInputEvent",
+                android.view.InputEvent::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+    }
 
     /** read on the input thread, written on the main thread by [applySettings] */
     @Volatile
@@ -392,6 +415,14 @@ class CornerInputMonitor(
     /** set once the gesture-monitor transport has failed to come up for good (see [startMonitorTransport]) */
     @Volatile
     private var monitorTransportDisabled = false
+
+    @Volatile
+    private var monitorStarting = false
+
+    @Volatile
+    private var probePrefsLogged = false
+
+    private var arbiterCropObserver: android.database.ContentObserver? = null
 
     private var receiverCreateFailures = 0
 
@@ -447,6 +478,7 @@ class CornerInputMonitor(
     val transport: String
         get() = when {
             monitorActive -> "gesture-monitor"
+            monitorStarting -> "pending"
             monitorTransportDisabled -> "spy-view-fallback"
             settings.enabled && (settings.left || settings.right) -> "pending"
             else -> "disabled"
@@ -465,10 +497,12 @@ class CornerInputMonitor(
 
     // ------------------------------------------------------------ transport B state
 
-    private val inputFeaturesField: Field =
+    private val inputFeaturesField: Field by lazy {
         WindowManager.LayoutParams::class.java.getField("inputFeatures").apply { isAccessible = true }
-    private val setTrustedOverlayMethod: Method =
+    }
+    private val setTrustedOverlayMethod: Method by lazy {
         WindowManager.LayoutParams::class.java.getMethod("setTrustedOverlay").apply { isAccessible = true }
+    }
 
     private class Binding(val view: SpyCornerView, var size: Int)
 
@@ -476,20 +510,28 @@ class CornerInputMonitor(
 
     // ------------------------------------------------------------ lifecycle
 
+    private val prewarmFanTask = Runnable {
+        if (!disposed) runCatching { ensureFan() }
+    }
+
+    private val ensureInsetProbeTask = Runnable {
+        if (!disposed) ensureInsetProbe()
+    }
+
     fun start() {
         // The cached geometry has to be in place BEFORE the transport starts: the input
         // thread's warm-up and the very first DOWN both read it, and it may only be computed
-        // here (WindowManager), never there.
-        if (Looper.myLooper() == mainHandler.looper) {
+        // here (WindowManager), never there. Power/keyguard/Settings IPC stays off main thread.
+        val begin = Runnable {
+            if (disposed) return@Runnable
             refreshGeometry()
-            refreshState()
+            stateHandler().post { if (!disposed) refreshState() }
             applySettings()
+        }
+        if (Looper.myLooper() == mainHandler.looper) {
+            begin.run()
         } else {
-            mainHandler.post {
-                refreshGeometry()
-                refreshState()
-                applySettings()
-            }
+            mainHandler.post(begin)
         }
         // Kept as a field so dispose() can take it back off: a lambda registered inline is
         // unreachable afterwards, and every hot reload left another live listener behind.
@@ -498,12 +540,8 @@ class CornerInputMonitor(
         prefs.registerOnSharedPreferenceChangeListener(listener)
         registerDebugReceiver()
         registerEnvironmentListeners()
-        // Pre-warm FanHost and cached apps in background so the very first swipe has apps ready
-        mainHandler.post { runCatching { ensureFan() } }
-        // Enumeration ground truth for the fan's data source (this process's uid) — install
-        // time is exactly the state a reboot leaves behind, which is what the panel bug needs
-        // compared against a later DEBUG_PROBE run. See AppEnumProbe.
-        Thread { runCatching { AppEnumProbe.run(context, logger, deep = false, prefs = prefs) } }.start()
+        // Pre-warm FanHost off the SystemUI startup burst; openFan/debug actions still create on demand.
+        mainHandler.postDelayed(prewarmFanTask, FAN_PREWARM_DELAY_MS)
         logger(Log.INFO, "MONITOR_INSTANCE_STARTED id=${System.identityHashCode(this)}", null)
     }
 
@@ -700,9 +738,11 @@ class CornerInputMonitor(
         keyguardListener = null
         prefsListener?.let { runCatching { prefs.unregisterOnSharedPreferenceChangeListener(it) } }
         prefsListener = null
+        stopStateThread()
         removeInsetProbe()
         stroke = null
         monitorActive = false
+        monitorStarting = false
         logger(Log.INFO, "MON_DISPOSED_FOR_HOT_RELOAD id=${System.identityHashCode(this)}", null)
     }
 
@@ -728,30 +768,31 @@ class CornerInputMonitor(
 
     private fun applySettings() {
         settings = RemotePrefs.read(prefs)
+        if (!probePrefsLogged) {
+            probePrefsLogged = true
+            logger(Log.INFO, AppEnumProbe.formatPrefsLine(settings), null)
+        }
         val wanted = settings.enabled && (settings.left || settings.right)
         if (wanted) startMonitorTransport() else stopMonitorTransport()
         // The SPY-view fallback only runs while the monitor transport is unavailable.
-        updateSide(SpySide.LEFT, !monitorActive && wanted && settings.left)
-        updateSide(SpySide.RIGHT, !monitorActive && wanted && settings.right)
+        val useFallback = !monitorActive && !monitorStarting && monitorTransportDisabled && wanted
+        updateSide(SpySide.LEFT, useFallback && settings.left)
+        updateSide(SpySide.RIGHT, useFallback && settings.right)
         // 气压校准的会话请求还在 → 保证 FanHost 存在。它是懒创建的，而「补上会话」只在 FanHost 的
         // 构造函数里跑一次（INIT_RESUME）：热重载/重启系统界面之后，用户早就点过的「开始校准」不该
         // 等到下一次划扇形才被受理 —— 否则设置页会一直停在「校准中」，看起来像功能坏了。
         if (settings.fanPressureCalibrationActive) mainHandler.post { runCatching { ensureFan() } }
+        logPrefsApplied()
+    }
+
+    private fun logPrefsApplied() {
         // change-only trace (fires on remote preference notifications)
         logger(
             Log.INFO,
             "PREFS_APPLIED enabled=" + settings.enabled + " left=" + settings.left +
                 " right=" + settings.right + " range=" + settings.rangeDp +
-                // `+` binds tighter than `if`, so the if-expression MUST be parenthesized here:
-                // unparenthesized, `… + if (monitorActive) "monitor" else "spy-view" + " " + …`
-                // parses as `… + (if (…) "monitor" else ("spy-view" + " " + …))` — i.e. with the
-                // gesture monitor up (the normal case) the geometry, the freeform snapshot and
-                // everything appended after it were silently dropped from this line.
-                " transport=" + (if (monitorActive) "monitor" else "spy-view") +
+                " transport=" + (if (monitorActive) "monitor" else if (monitorStarting) "pending" else "spy-view") +
                 " " + boundsForLog() +
-                // The freeform half of the same snapshot: this process acts on THESE values, so a
-                // settings page that shows something else is a lost push, not a UI bug (see
-                // RemoteBridge.syncLocal).
                 " freeform[enabled=" + settings.flymeFreeformEnabled +
                 " center=" + settings.flymeFreeformCenter +
                 " vpos=" + settings.flymeFreeformVerticalPct +
@@ -759,7 +800,6 @@ class CornerInputMonitor(
                 " mini=" + settings.flymeFreeformSwipeUpMini +
                 " noOffset=" + settings.flymeFreeformNoOffset +
                 " dim=" + settings.flymeFreeformDimBg + "]" +
-                // 图标那一半（见 AppRepository 的分身图标）：分身图标一律取主空间那张，这一项只管角标。
                 " icon[cloneBadge=" + settings.cloneBadge + "]",
             null,
         )
@@ -768,22 +808,14 @@ class CornerInputMonitor(
     // ------------------------------------------------------------ transport A
 
     private fun startMonitorTransport() {
-        if (monitorActive || monitorTransportDisabled) return
+        if (monitorActive || monitorStarting || monitorTransportDisabled) return
+        monitorStarting = true
         try {
-            // Assign before anything else can throw: a monitor we created but failed to
-            // wire must still be disposed, or its input channel leaks in system_server.
-            val created = createMonitor()
-            monitor = created
-            val channel = created.inputChannel
-            // The receiver belongs on its OWN thread (see [inputThread]).
+            // The receiver and monitorGestureInput() Binder IPC belong on their OWN thread (see [inputThread]).
             // THREAD_PRIORITY_URGENT_DISPLAY is the priority the input dispatcher itself uses
             // for gesture handling: this callback is a deadline, not housekeeping — it has
             // milliseconds to pilfer the stream before MiuiHome's native recogniser owns the
             // gesture.
-            //
-            // **这条 Looper 上只许有输入回调**：Looper 要等当前消息跑完才回到 epoll，任何排在输入
-            // 通道 fd 前面的活都会变成 DOWN 的时延（看门狗就这样被挪走了，见 [stateWatchdog]）。
-            // 需要"顺便跑一下"的东西一律另开线程或发去主线程。
             val thread = HandlerThread(
                 "bubbledrawer-corner-input",
                 android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY,
@@ -792,21 +824,31 @@ class CornerInputMonitor(
             val handler = Handler(thread.looper)
             inputThread = thread
             inputHandler = handler
-            // The IME probe is a WINDOW (see [insetProbe]); it belongs to a moment with no
-            // deadline — never to the first corner DOWN, where it used to cost the gesture — and
-            // it belongs to the corner feature being ON, so it is created here rather than for
-            // every process that merely loads the module.
-            mainHandler.post { if (!disposed) ensureInsetProbe() }
-            // Counts as up as soon as the channel exists: applySettings() must NOT fall back to
-            // the SPY-view windows just because the receiver is created a beat later, and the
-            // creation cannot fail in practice (a failure is logged and retried from scratch).
-            monitorActive = true
-            // channel.token is @hide too: never let a diagnostics call decide whether the
-            // transport counts as up.
-            val tokenDesc = runCatching { channel.token.toString() }.getOrElse { "?" }
+            // Defer the IME probe window slightly so SystemUI's boot path never blocks on addView.
+            mainHandler.removeCallbacks(ensureInsetProbeTask)
+            mainHandler.postDelayed(ensureInsetProbeTask, INSET_PROBE_DELAY_MS)
             handler.post {
-                if (disposed || monitor !== created) return@post
+                if (disposed || inputThread !== thread) {
+                    monitorStarting = false
+                    thread.quitSafely()
+                    return@post
+                }
+                var created: InputMonitor? = null
                 try {
+                    created = createMonitor()
+                    if (disposed || inputThread !== thread) {
+                        runCatching { created.dispose() }
+                        monitorStarting = false
+                        thread.quitSafely()
+                        return@post
+                    }
+                    monitor = created
+                    val channel = created.inputChannel
+                    monitorActive = true
+                    monitorStarting = false
+                    // channel.token is @hide too: never let a diagnostics call decide whether the
+                    // transport counts as up.
+                    val tokenDesc = runCatching { channel.token.toString() }.getOrElse { "?" }
                     receiver = object : InputEventReceiver(channel, thread.looper) {
                         override fun onInputEvent(event: InputEvent) {
                             var handled = false
@@ -828,8 +870,6 @@ class CornerInputMonitor(
                         null,
                     )
                     warmUp()
-                    // 看门狗走自己的线程（曾经在输入线程上，见 [stateWatchdog]）——
-                    // 这一行是给用户日志留的证据：两个线程名必须是分开的。
                     val state = stateHandler()
                     logger(
                         Log.INFO,
@@ -837,35 +877,75 @@ class CornerInputMonitor(
                             "every=${STATE_REFRESH_MS}ms",
                         null,
                     )
+                    registerArbiterCropObserver(state)
+                    state.removeCallbacks(stateWatchdog)
                     state.post(stateWatchdog)
+                    mainHandler.post { if (!disposed) logPrefsApplied() }
                 } catch (t: Throwable) {
-                    // Recovery is a full restart of the transport (the receiver cannot be built
-                    // twice on the same channel anyway), but it must not become a loop: after a
-                    // couple of attempts the monitor transport is declared unusable and the
-                    // SPY-view fallback takes over — the same degradation a failed
-                    // monitorGestureInput gets.
-                    logger(Log.WARN, "MON_RECEIVER_CREATE_FAILED", t)
-                    receiverCreateFailures++
-                    mainHandler.post {
+                    val wasCreated = created != null
+                    if (!wasCreated) {
+                        monitorActive = false
+                        monitorStarting = false
+                        logger(Log.WARN, "MON_INPUT_UNAVAILABLE_FALLBACK_SPY_VIEW", t)
                         runCatching { stopMonitorTransport() }
-                        if (receiverCreateFailures > MAX_RECEIVER_ATTEMPTS) {
-                            monitorTransportDisabled = true
-                            logger(
-                                Log.ERROR,
-                                "MON_RECEIVER_GIVING_UP attempts=$receiverCreateFailures " +
-                                    "— 角落采集降级为 SPY 窗口",
-                                null,
-                            )
+                        mainHandler.post {
+                            if (!disposed) {
+                                monitorTransportDisabled = true
+                                applySettings()
+                            }
                         }
-                        applySettings()
+                    } else {
+                        logger(Log.WARN, "MON_RECEIVER_CREATE_FAILED", t)
+                        receiverCreateFailures++
+                        monitorStarting = false
+                        mainHandler.post {
+                            runCatching { stopMonitorTransport() }
+                            if (receiverCreateFailures > MAX_RECEIVER_ATTEMPTS) {
+                                monitorTransportDisabled = true
+                                logger(
+                                    Log.ERROR,
+                                    "MON_RECEIVER_GIVING_UP attempts=$receiverCreateFailures " +
+                                        "— 角落采集降级为 SPY 窗口",
+                                    null,
+                                )
+                            }
+                            if (!disposed) applySettings()
+                        }
                     }
                 }
             }
         } catch (t: Throwable) {
             monitorActive = false
+            monitorStarting = false
             logger(Log.WARN, "MON_INPUT_UNAVAILABLE_FALLBACK_SPY_VIEW", t)
             disposeMonitor()
         }
+    }
+
+    private fun registerArbiterCropObserver(handler: Handler) {
+        if (arbiterCropObserver != null) return
+        val uri = android.provider.Settings.Global.getUriFor(LauncherMonitorRegion.SETTING_ARBITER_CROP_STATE)
+            ?: return
+        val observer = object : android.database.ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean) {
+                if (!disposed) refreshArbiterCropState()
+            }
+        }
+        runCatching {
+            context.contentResolver.registerContentObserver(uri, false, observer)
+        }.onSuccess { arbiterCropObserver = observer }
+            .onFailure { logger(Log.WARN, "MON_ARBITER_OBSERVER_FAILED", it) }
+    }
+
+    private fun stopStateThread() {
+        arbiterCropObserver?.let { obs ->
+            runCatching { context.contentResolver.unregisterContentObserver(obs) }
+        }
+        arbiterCropObserver = null
+        stateHandlerRef?.removeCallbacks(stateWatchdog)
+        stateHandlerRef = null
+        stateThread?.quitSafely()
+        stateThread = null
     }
 
     /**
@@ -1007,10 +1087,12 @@ class CornerInputMonitor(
      * drops the watchdog.
      */
     private fun stopMonitorTransport() {
-        if (!monitorActive && monitor == null) return
+        mainHandler.removeCallbacks(ensureInsetProbeTask)
+        if (!monitorActive && !monitorStarting && monitor == null && inputThread == null) return
         // The corner feature is not wanted (or is being rebuilt): the probe window goes with it,
         // so a disabled feature costs no window at all. It is re-created on the next start.
         removeInsetProbe()
+        stopStateThread()
         val thread = inputThread
         val toDispose = receiver
         val monitorToDispose = monitor
@@ -1019,6 +1101,7 @@ class CornerInputMonitor(
         inputThread = null
         inputHandler = null
         monitorActive = false
+        monitorStarting = false
         val cleanup = Runnable {
             stroke?.cancel()
             stroke = null
@@ -1033,6 +1116,7 @@ class CornerInputMonitor(
 
     private fun disposeMonitor() {
         stroke = null
+        stopStateThread()
         runCatching { receiver?.dispose() }
         runCatching { monitor?.dispose() }
         receiver = null
@@ -1040,9 +1124,6 @@ class CornerInputMonitor(
         inputThread?.quitSafely()
         inputThread = null
         inputHandler = null
-        stateThread?.quitSafely()
-        stateThread = null
-        stateHandlerRef = null
     }
 
     /** One dispatcher event from the gesture monitor; returns whether WE claimed the stream. */
@@ -2138,7 +2219,11 @@ class CornerInputMonitor(
          * **它跑在看门狗自己的线程上**，不在输入线程上：每次刷新是两次 binder 往返，排在输入通道的
          * fd 回调前面就是偶尔一笔 DOWN 的 15ms（2026-10-12 用户反馈的成因，见 [stateWatchdog]）。
          */
-        const val STATE_REFRESH_MS = 250L
+        const val STATE_REFRESH_MS = 1500L
+
+        const val FAN_PREWARM_DELAY_MS = 2000L
+
+        const val INSET_PROBE_DELAY_MS = 1200L
 
         /** 每多少笔角落手势打一行 `MON_LAT` 汇总（偏慢的每一笔都会单独打 `MON_LAT_SLOW`）。 */
         const val LAT_REPORT_EVERY = 20

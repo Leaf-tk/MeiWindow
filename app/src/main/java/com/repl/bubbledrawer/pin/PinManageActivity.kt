@@ -73,9 +73,12 @@ class PinManageActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 从后台或扇形「更多」面板返回时主动刷新一次，确保与面板内的编辑即时同步。
-        repo.invalidate()
-        pinManageModel?.reload()
+        // 从后台或扇形「更多」面板返回时仅在缓存需要刷新时重扫应用列表，否则只刷新收藏状态。
+        if (repo.cacheNeedsRefresh()) {
+            pinManageModel?.reload()
+        } else {
+            pinManageModel?.refreshPins()
+        }
     }
 
     override fun onDestroy() {

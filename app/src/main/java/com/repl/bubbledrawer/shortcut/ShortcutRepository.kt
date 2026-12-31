@@ -17,6 +17,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.repl.bubbledrawer.launch.MiuiFreeform
 import com.repl.bubbledrawer.lightopen.LightOpen
 import com.repl.bubbledrawer.xposed.SettingsStore
@@ -31,7 +33,7 @@ object ShortcutRepository {
     private const val SCAN_MIN_INTERVAL_MS = 3_000L
 
     /** 扫描结果的复用窗口：面板连着开几次不该重扫（几十毫秒到几百毫秒 + 几百张图标）。 */
-    private const val SCAN_TTL_MS = 30_000L
+    private const val SCAN_TTL_MS = 10 * 60_000L
 
     /** App 侧缓存多旧才值得再请求一次全量上报。 */
     private const val REFRESH_TTL_MS = 30 * 60_000L
@@ -249,62 +251,51 @@ object ShortcutRepository {
             }
         }
 
-        val progress = onProgress?.let { ShortcutProgress(it, countCandidates(context)) }
-        val appShortcuts = loadAppShortcuts(context, progress)
-        // 扫描里已经注入过桌面捷径并计过数；这里再读一次只为返回给调用方（去重由调用方做），
-        // 不再重复推进进度，否则数字会超过总数。
-        val desktopShortcuts = loadDesktopShortcuts(context)
-        progress?.setDone(appShortcuts.size + desktopShortcuts.size)
-        return Pair(appShortcuts, desktopShortcuts)
-    }
-
-    /** 粗略的总数：LauncherApps 快捷方式 + 桌面捷径 + 微信/支付宝兜底 2 条。 */
-    private fun countCandidates(context: Context): Int {
-        var total = 2
-        runCatching {
-            val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
-            val userManager = context.getSystemService(Context.USER_SERVICE) as? UserManager
-            val profiles = userManager?.userProfiles ?: listOf(Process.myUserHandle())
-            if (launcherApps != null) {
-                for (profile in profiles) {
-                    val q = LauncherApps.ShortcutQuery().setQueryFlags(1051)
-                    total += launcherApps.getShortcuts(q, profile)?.size ?: 0
-                }
-            }
+        val progress = onProgress?.let { ShortcutProgress(it, 2) }
+        val (appShortcuts, usedSystemUiScan) = loadAppShortcutsWithSource(context, progress)
+        // SystemUI 扫描里已经包含桌面捷径与必需兜底：直接分区返回，避免再查一次桌面 Provider。
+        val (primary, desktopShortcuts) = if (usedSystemUiScan) {
+            appShortcuts.partition { it.type != ShortcutType.DESKTOP_PINNED }
+        } else {
+            val desktop = loadDesktopShortcuts(context, progress)
+            appShortcuts to desktop
         }
-        runCatching {
-            val cursor = context.contentResolver.query(
-                Uri.parse("content://com.miui.home.launcher.settings/favorites"),
-                arrayOf("_id"),
-                null,
-                null,
-                null,
-            )
-            cursor?.use { total += it.count }
-        }
-        return total.coerceAtLeast(1)
+        progress?.setDone(primary.size + desktopShortcuts.size)
+        return Pair(primary, desktopShortcuts)
     }
 
     /** 扫描进度：total 是估算值，done 只增不减；total < done 时自动抬高，避免 1/0。 */
     internal class ShortcutProgress(
         private val callback: (Int, Int) -> Unit,
         initialTotal: Int,
+        private val clock: () -> Long = SystemClock::uptimeMillis,
+        private val minEmitIntervalMs: Long = 48L,
     ) {
         private var total = initialTotal.coerceAtLeast(1)
         private var done = 0
+        private var lastEmitAt = 0L
+
+        fun addTotal(delta: Int) {
+            if (delta > 0) {
+                total += delta
+            }
+        }
 
         fun step(count: Int = 1) {
             done += count
-            emit()
+            emit(force = false)
         }
 
         fun setDone(value: Int) {
             if (value > done) done = value
-            emit()
+            emit(force = true)
         }
 
-        private fun emit() {
+        private fun emit(force: Boolean) {
             if (done > total) total = done
+            val now = clock()
+            if (!force && lastEmitAt != 0L && now - lastEmitAt < minEmitIntervalMs) return
+            lastEmitAt = now
             callback(done, total)
         }
     }
@@ -375,6 +366,17 @@ object ShortcutRepository {
      */
     fun peekCached(pinKey: String): ShortcutItem? = synchronized(scanLock) {
         lastScan.firstOrNull { it.pinKey == pinKey }
+    }
+
+    /** 扫描缓存是否仍在有效期内（且非空），用于首帧同步播种判断是否需要重扫。 */
+    fun isScanCacheFresh(): Boolean = synchronized(scanLock) {
+        lastScan.isNotEmpty() && lastScanAt != 0L && (SystemClock.uptimeMillis() - lastScanAt) < SCAN_TTL_MS
+    }
+
+    /** 零 IPC 读取上一次扫描结果的拆分视图（非桌面捷径, 桌面捷径）。 */
+    fun peekCachedSplit(): Pair<List<ShortcutItem>, List<ShortcutItem>>? = synchronized(scanLock) {
+        if (lastScan.isEmpty()) return@synchronized null
+        lastScan.partition { it.type != ShortcutType.DESKTOP_PINNED }
     }
 
     /** 一次扫描 + 上报的结果，给 hook 侧记一行日志用（诊断页读的就是这些标记）。 */
@@ -455,6 +457,8 @@ object ShortcutRepository {
                         continue
                     }
                     launcherAppsOk = true
+                    progress?.addTotal(rawShortcuts.size)
+                    val appLabels = HashMap<String, String?>()
 
                     for (info in rawShortcuts) {
                         if (!info.isEnabled) continue
@@ -470,10 +474,12 @@ object ShortcutRepository {
                             ?: runCatching { pm.getApplicationIcon(info.`package`) }.getOrNull()
 
                         val bitmap = icon?.let { runCatching { drawableToBitmap(it, ShortcutBridge.ICON_MAX_PX) }.getOrNull() }
-                        val appLabel = runCatching {
-                            val appInfo = pm.getApplicationInfo(info.`package`, 0)
-                            pm.getApplicationLabel(appInfo).toString()
-                        }.getOrNull()
+                        val appLabel = appLabels.getOrPut(info.`package`) {
+                            runCatching {
+                                val appInfo = pm.getApplicationInfo(info.`package`, 0)
+                                pm.getApplicationLabel(appInfo).toString()
+                            }.getOrNull()
+                        }
 
                         result.add(
                             ShortcutItem(
@@ -512,6 +518,13 @@ object ShortcutRepository {
 
         // 注入微信、支付宝扫一扫/付款码核心兜底
         injectEssentialShortcuts(context, result, seenKeys)
+
+        // 后台预热图标视觉分析缓存（透明底检测 / 浅色前景判断 / 归一化 ImageBitmap），
+        // 避免功能页首次打开时在主线程组合里集中执行 getPixels。
+        for (item in result) {
+            val bmp = item.iconBitmap ?: continue
+            runCatching { analyzeIcon(item, bmp) }
+        }
         return ScanOutcome(result, launcherAppsOk)
     }
 
@@ -528,7 +541,12 @@ object ShortcutRepository {
     internal fun loadAppShortcuts(
         context: Context,
         progress: ShortcutProgress? = null,
-    ): List<ShortcutItem> {
+    ): List<ShortcutItem> = loadAppShortcutsWithSource(context, progress).first
+
+    private fun loadAppShortcutsWithSource(
+        context: Context,
+        progress: ShortcutProgress? = null,
+    ): Pair<List<ShortcutItem>, Boolean> {
         val result = mutableListOf<ShortcutItem>()
         val seenKeys = mutableSetOf<String>()
 
@@ -567,7 +585,7 @@ object ShortcutRepository {
         injectEssentialShortcuts(context, result, seenKeys)
         // 缓存/XML 分支没有逐条 step：这里把进度推到最终条数（只增不减）。
         progress?.setDone(result.size)
-        return result
+        return result to launcherAppsSuccess
     }
 
     private fun maybeRequestRefresh(context: Context, cacheEmpty: Boolean) {
@@ -951,10 +969,147 @@ object ShortcutRepository {
      */
     private val normalizedIcons = android.util.LruCache<String, Bitmap>(24)
 
+    /** 图标视觉分析结果：一次 getPixels 同时得出透明底判定、浅色前景判定与归一化 ImageBitmap。 */
+    data class IconVisualInfo(
+        val isTransparent: Boolean,
+        val isLight: Boolean,
+        val imageBitmap: ImageBitmap,
+    )
+
+    private val iconVisualCache = android.util.LruCache<String, IconVisualInfo>(128)
+
     /** 应用更新/卸载后不能继续用旧的宿主图标或快捷方式图标。 */
     fun invalidateIconCaches() {
         normalizedIcons.evictAll()
+        iconVisualCache.evictAll()
         appIcons.evictAll()
+        synchronized(scanLock) {
+            lastScanAt = 0L
+        }
+    }
+
+    /**
+     * 合并 [isTransparentBitmap]、[isLightForeground] 和 [normalizedForeground] 为单次
+     * `getPixels` 扫描，并按 `pinKey@identityHashCode` 缓存结果。
+     */
+    fun analyzeIcon(item: ShortcutItem, bitmap: Bitmap): IconVisualInfo {
+        val key = "${item.pinKey}@${System.identityHashCode(bitmap)}"
+        iconVisualCache.get(key)?.let { return it }
+
+        if (bitmap.isRecycled || bitmap.config == Bitmap.Config.HARDWARE || !bitmap.hasAlpha()) {
+            return IconVisualInfo(
+                isTransparent = false,
+                isLight = false,
+                imageBitmap = bitmap.asImageBitmap(),
+            ).also { iconVisualCache.put(key, it) }
+        }
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 2 || h <= 2) {
+            return IconVisualInfo(
+                isTransparent = false,
+                isLight = false,
+                imageBitmap = bitmap.asImageBitmap(),
+            ).also { iconVisualCache.put(key, it) }
+        }
+
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var midAlphaPixels = 0
+        var visiblePixels = 0
+        val step = (maxOf(w, h) / 32).coerceAtLeast(1)
+        var totalSampled = 0
+        for (y in 0 until h step step) {
+            val row = y * w
+            for (x in 0 until w step step) {
+                totalSampled++
+                val a = android.graphics.Color.alpha(pixels[row + x])
+                if (a in 8..60) midAlphaPixels++
+                if (a > 8) visiblePixels++
+            }
+        }
+        val safeTotal = totalSampled.coerceAtLeast(1)
+        val midRatio = midAlphaPixels.toFloat() / safeTotal
+        val coverage = visiblePixels.toFloat() / safeTotal
+        val isTransparent = midRatio < 0.10f && coverage < 0.46f
+
+        if (!isTransparent) {
+            return IconVisualInfo(
+                isTransparent = false,
+                isLight = false,
+                imageBitmap = bitmap.asImageBitmap(),
+            ).also { iconVisualCache.put(key, it) }
+        }
+
+        // 浅色前景判断（复用同一 pixels 数组）
+        var totalLightness = 0f
+        var lightCount = 0
+        val lightStep = (maxOf(w, h) / 10).coerceAtLeast(1)
+        for (y in 0 until h step lightStep) {
+            val row = y * w
+            for (x in 0 until w step lightStep) {
+                val pixel = pixels[row + x]
+                val a = android.graphics.Color.alpha(pixel)
+                if (a > 100) {
+                    val r = android.graphics.Color.red(pixel)
+                    val g = android.graphics.Color.green(pixel)
+                    val b = android.graphics.Color.blue(pixel)
+                    totalLightness += (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+                    lightCount++
+                }
+            }
+        }
+        val isLight = lightCount > 0 && (totalLightness / lightCount) > 0.82f
+
+        // 归一化前景包围盒（复用同一 pixels 数组）
+        val normalizedBmp = normalizedIcons.get(key) ?: run {
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    if (android.graphics.Color.alpha(pixels[row + x]) > 25) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val resultBmp = if (maxX < minX || maxY < minY) {
+                bitmap
+            } else {
+                val targetSize = 192
+                val targetFraction = 0.62f
+                val contentW = (maxX - minX + 1).coerceAtLeast(1)
+                val contentH = (maxY - minY + 1).coerceAtLeast(1)
+                val scale = (targetSize * targetFraction) / maxOf(contentW, contentH)
+                val destW = (contentW * scale).toInt().coerceAtLeast(1)
+                val destH = (contentH * scale).toInt().coerceAtLeast(1)
+                val outBitmap = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(outBitmap)
+                val srcRect = android.graphics.Rect(minX, minY, maxX + 1, maxY + 1)
+                val destX = (targetSize - destW) / 2
+                val destY = (targetSize - destH) / 2
+                val destRect = android.graphics.Rect(destX, destY, destX + destW, destY + destH)
+                val paint = android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG,
+                )
+                canvas.drawBitmap(bitmap, srcRect, destRect, paint)
+                outBitmap
+            }
+            normalizedIcons.put(key, resultBmp)
+            resultBmp
+        }
+
+        return IconVisualInfo(
+            isTransparent = true,
+            isLight = isLight,
+            imageBitmap = normalizedBmp.asImageBitmap(),
+        ).also { iconVisualCache.put(key, it) }
     }
 
     fun normalizedForeground(item: ShortcutItem, bitmap: Bitmap): Bitmap {

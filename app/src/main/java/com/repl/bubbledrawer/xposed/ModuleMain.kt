@@ -28,10 +28,9 @@ class ModuleMain : XposedModule() {
     private var systemUiClassLoader: ClassLoader? = null
 
     /**
-     * 「轻量打开」两侧的 hook 安装器。**必须持有引用**：它们的 prefs 监听器是重建缓存的入口，
+     * 「轻量打开」system_server 侧安装器。**必须持有引用**：它们的 prefs 监听器是重建缓存的入口，
      * 而 SharedPreferences 对监听器只持弱引用 —— 被 GC 掉就等于开关不再生效（且毫无征兆）。
      */
-    private var lightOpenSystemUi: LightOpenSystemUi? = null
     private var lightOpenGate: LightOpenGate? = null
     private var launcherMonitorRegion: LauncherMonitorRegion? = null
 
@@ -56,25 +55,7 @@ class ModuleMain : XposedModule() {
         // AndroidHiddenApiBypass.setHiddenApiExemptions' "L<fqcn>;" signature form
         // (Helper.java). MUST run before any of those classes is resolved.
         val exempted = runCatching {
-            org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions(
-                "",
-                "Landroid/view/InputMonitor;",
-                "Landroid/view/InputChannel;",
-                "Landroid/view/InputEventReceiver;",
-                "Landroid/view/InputEvent;",
-                "Landroid/hardware/input/InputManagerGlobal;",
-                "Landroid/hardware/input/InputManager;",
-                "Landroid/view/inputmethod/InputMethodManager;",
-                "Landroid/app/ActivityThread;",
-                "Landroid/content/pm/IPackageManager;",
-                "Landroid/util/MiuiFreeformLaunchConfig;",
-                "Landroid/util/MiuiMultiWindowUtils;",
-                "Landroid/app/ActivityOptions;",
-                "Lcom/android/wm/shell/",
-                "Lcom/android/systemui/animation/",
-                "Lcom/android/systemui/qs/",
-                "Lcom/android/systemui/statusbar/phone/",
-            )
+            org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions("")
         }.getOrDefault(false)
         log(if (exempted) Log.INFO else Log.WARN, TAG, "HIDDEN_API_EXEMPT=$exempted")
         val properties = getFrameworkProperties()
@@ -104,12 +85,6 @@ class ModuleMain : XposedModule() {
             hooksInstalled = true
             systemUiClassLoader = param.classLoader
             SystemUiHookInstaller(this, prefs).also { systemUiInstaller = it }.install(param.classLoader)
-            // 轻量打开的两项（点通知 / 控制中心长按）都在 SystemUI 进程里做 —— 系统闸门对
-            // SystemUI 发起的启动直接早退，见 LightOpenSystemUi 的类注释。
-            runCatching {
-                LightOpenSystemUi(this, prefs) { systemUiInstaller?.capturedContext() }
-                    .also { lightOpenSystemUi = it }.install(param.classLoader)
-            }.onFailure { log(Log.WARN, TAG, "LIGHT_OPEN_SYSTEMUI_INSTALL_FAILED", it) }
         }
     }
 
@@ -169,9 +144,12 @@ class ModuleMain : XposedModule() {
             param.setSavedInstanceState(arrayOf(processName, context, loader))
         }.onFailure { log(Log.WARN, TAG, "HOT_RELOAD_STATE_SAVE_FAILED", it) }
         runCatching { systemUiInstaller?.dispose() }
+        runCatching { lightOpenGate?.dispose() }
+        if (processName == PROCESS_SYSTEM) {
+            runCatching { com.repl.bubbledrawer.launch.FlymeFreeformController.disposeStaticPrefsCache() }
+        }
         runCatching { launcherMonitorRegion?.dispose() }
         systemUiInstaller = null
-        lightOpenSystemUi = null
         lightOpenGate = null
         launcherMonitorRegion = null
         return true
@@ -215,11 +193,6 @@ class ModuleMain : XposedModule() {
                 }
                 if (loader != null) systemUiClassLoader = loader
                 SystemUiHookInstaller(this, prefs).also { systemUiInstaller = it }.reinstall(ctx)
-                runCatching {
-                    LightOpenSystemUi(this, prefs) { systemUiInstaller?.capturedContext() }
-                        .also { lightOpenSystemUi = it }
-                        .install(loader ?: javaClass.classLoader)
-                }.onFailure { log(Log.WARN, TAG, "HOT_RELOAD_LIGHT_OPEN_FAILED", it) }
             }.onFailure { log(Log.WARN, TAG, "HOT_RELOAD_REINSTALL_FAILED", it) }
         }
 

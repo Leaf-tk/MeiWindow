@@ -2,6 +2,7 @@ package com.repl.bubbledrawer.pin
 
 import android.content.Context
 import android.view.View
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
@@ -22,7 +23,13 @@ import androidx.savedstate.SavedStateRegistryOwner
 import com.repl.bubbledrawer.ui.theme.BubbleDrawerTheme
 import com.repl.bubbledrawer.ui.util.rememberBlurBackdrop
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassSearchOverlayDefaults
+import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * View-tree owners for a [ComposeView] that lives in a window with NO Activity — the
@@ -64,67 +71,80 @@ class OverlayComposeOwners : LifecycleOwner, ViewModelStoreOwner, SavedStateRegi
     }
 
     fun attachTo(view: View) {
-        setViewTreeOwner(
-            view,
-            className = "androidx.lifecycle.ViewTreeLifecycleOwner",
-            owner = this as LifecycleOwner,
-        )
-        setViewTreeOwner(
-            view,
-            className = "androidx.lifecycle.ViewTreeViewModelStoreOwner",
-            owner = this as ViewModelStoreOwner,
-        )
-        setViewTreeOwner(
-            view,
-            className = "androidx.savedstate.ViewTreeSavedStateRegistryOwner",
-            owner = this as SavedStateRegistryOwner,
-        )
-        setViewTreeOwner(
-            view,
-            className = "androidx.navigationevent.ViewTreeNavigationEventDispatcherOwner",
-            owner = this as NavigationEventDispatcherOwner,
-        )
+        val resolved = resolveSetters()
+        invokeSetter(resolved.lifecycle, "androidx.lifecycle.ViewTreeLifecycleOwner", view, this as LifecycleOwner)
+        invokeSetter(resolved.viewModelStore, "androidx.lifecycle.ViewTreeViewModelStoreOwner", view, this as ViewModelStoreOwner)
+        invokeSetter(resolved.savedState, "androidx.savedstate.ViewTreeSavedStateRegistryOwner", view, this as SavedStateRegistryOwner)
+        invokeSetter(resolved.navigationEvent, "androidx.navigationevent.ViewTreeNavigationEventDispatcherOwner", view, this as NavigationEventDispatcherOwner)
     }
 
-
-    /**
-     * Reflective `ViewTreeXxx.set(view, owner)`.
-     *
-     * Why reflection: the three ViewTree setter classes are Java classes in
-     * lifecycle-runtime / lifecycle-viewmodel / savedstate, but the Kotlin compile
-     * classpath resolves them from an artifact variant where they are not visible
-     * (AGP 9 built-in Kotlin + KMP metadata) — verified by a minimal import probe that
-     * failed against the same classpath where javap finds the class in the aar. At
-     * RUNTIME the real classes are present (they ship inside this APK), so reflection
-     * is not a behavior change, only a link-time workaround. Same trick the module
-     * already uses for @hide platform input classes (compileOnly(:hiddenapi)).
-     */
-    private fun setViewTreeOwner(view: View, className: String, owner: Any) {
+    private fun invokeSetter(entry: SetterEntry?, className: String, view: View, owner: Any) {
+        if (entry == null) return
         runCatching {
+            entry.setter.invoke(null, view, owner)
+            if (!entry.verified.get() && entry.verified.compareAndSet(false, true)) {
+                val readBack = entry.getter?.invoke(null, view)
+                if (readBack !== owner) {
+                    android.util.Log.w(
+                        "BubbleDrawer",
+                        "VTREE MISMATCH $className: set/get disagree — duplicate class copies " +
+                            "with different tag ids in this process",
+                    )
+                } else {
+                    android.util.Log.i(
+                        "BubbleDrawer",
+                        "VTREE $className ok readback=true sameOwner=true",
+                    )
+                }
+            }
+        }.onFailure {
+            android.util.Log.w("BubbleDrawer", "ViewTree owner setup failed: $className", it)
+        }
+    }
+
+    companion object {
+        private class SetterEntry(
+            val setter: Method,
+            val getter: Method?,
+            val verified: AtomicBoolean = AtomicBoolean(false),
+        )
+
+        private class ResolvedSetters(
+            val lifecycle: SetterEntry?,
+            val viewModelStore: SetterEntry?,
+            val savedState: SetterEntry?,
+            val navigationEvent: SetterEntry?,
+        )
+
+        @Volatile
+        private var cachedSetters: ResolvedSetters? = null
+
+        private fun resolveSetter(className: String): SetterEntry? = runCatching {
             val holder = Class.forName(className)
             val ownerType = holder.methods.firstOrNull { it.name == "set" }?.parameterTypes?.get(1)
                 ?: throw NoSuchMethodException("$className.set")
             val setter = holder.getMethod("set", View::class.java, ownerType)
-            setter.invoke(null, view, owner)
-            // VERIFY the write landed by reading back through the same class's `get`. If
-            // set/get disagree (two copies of this class in one process → different tag
-            // ids), fail loudly HERE instead of inside ComposeView.attach later.
             val getter = holder.methods.firstOrNull { it.name == "get" }
-            val readBack = getter?.invoke(null, view)
-            android.util.Log.i(
-                "BubbleDrawer",
-                "VTREE $className ok readback=" + (readBack != null) +
-                    " sameOwner=" + (readBack === owner),
-            )
-            if (readBack !== owner) {
-                android.util.Log.w(
-                    "BubbleDrawer",
-                    "VTREE MISMATCH $className: set/get disagree — duplicate class copies " +
-                        "with different tag ids in this process",
-                )
-            }
+            SetterEntry(setter, getter)
         }.onFailure {
-            android.util.Log.w("BubbleDrawer", "ViewTree owner setup failed: $className", it)
+            android.util.Log.w("BubbleDrawer", "ViewTree owner resolve failed: $className", it)
+        }.getOrNull()
+
+        private fun resolveSetters(): ResolvedSetters {
+            cachedSetters?.let { return it }
+            return synchronized(this) {
+                cachedSetters ?: ResolvedSetters(
+                    lifecycle = resolveSetter("androidx.lifecycle.ViewTreeLifecycleOwner"),
+                    viewModelStore = resolveSetter("androidx.lifecycle.ViewTreeViewModelStoreOwner"),
+                    savedState = resolveSetter("androidx.savedstate.ViewTreeSavedStateRegistryOwner"),
+                    navigationEvent = resolveSetter("androidx.navigationevent.ViewTreeNavigationEventDispatcherOwner"),
+                ).also { cachedSetters = it }
+            }
+        }
+
+        /** Pre-resolves the four reflective ViewTree setters on a background thread. */
+        fun prewarmSetters() {
+            resolveSetters()
         }
     }
 }
@@ -139,6 +159,33 @@ class OverlayComposeOwners : LifecycleOwner, ViewModelStoreOwner, SavedStateRegi
  * system font scale; [BubbleDrawerTheme] still resolves the same palette.
  */
 object PanelContentFactory {
+    private val classesPrewarmed = AtomicBoolean(false)
+
+    /**
+     * Triggers class loading for the overlay panel's hot Compose/Miuix types off the main thread.
+     * Uses compile-time `::class.java` references so R8 keeps exact renamed symbols in release builds.
+     */
+    fun prewarmClasses() {
+        if (!classesPrewarmed.compareAndSet(false, true)) return
+        runCatching {
+            arrayOf(
+                ComposeView::class.java,
+                OverlayComposeOwners::class.java,
+                PinManageModel::class.java,
+                Sections::class.java,
+                LetterIndexBar::class.java,
+                LazyGridState::class.java,
+                MiuixTheme::class.java,
+                LayerBackdrop::class.java,
+                top.yukonga.miuix.kmp.basic.ScrollBehavior::class.java,
+                GlassTopAppBarDefaults::class.java,
+                GlassSearchOverlayDefaults::class.java,
+                com.repl.bubbledrawer.ui.theme.StatusColors::class.java,
+            ).forEach { it.name }
+            OverlayComposeOwners.prewarmSetters()
+        }
+    }
+
     /**
      * Builds the panel content and its view-tree owners.
      *

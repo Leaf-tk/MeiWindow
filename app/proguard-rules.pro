@@ -19,6 +19,7 @@
 -keep class androidx.lifecycle.ViewTreeLifecycleOwner { *; }
 -keep class androidx.lifecycle.ViewTreeViewModelStoreOwner { *; }
 -keep class androidx.savedstate.ViewTreeSavedStateRegistryOwner { *; }
+-keep class androidx.navigationevent.ViewTreeNavigationEventDispatcherOwner { *; }
 
 # The Xposed metadata resources are merged verbatim (packaging block) and LSPosed reads
 # them by path — nothing to keep for them here, noted to explain the java_init.list

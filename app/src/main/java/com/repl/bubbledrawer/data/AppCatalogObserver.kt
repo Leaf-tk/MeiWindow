@@ -41,6 +41,13 @@ class AppCatalogObserver(
 
     private val profileReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_USER_UNLOCKED) {
+                // 解锁时只按需触发一次重扫，不调 repo.invalidate() 清空图标缓存（避免与 FanHost.unlockReceiver 重复）。
+                if (closed || !repo.cacheNeedsRefresh()) return
+                handler.removeCallbacks(notifyChanged)
+                handler.postDelayed(notifyChanged, 150L)
+                return
+            }
             val packages = intent?.getStringArrayExtra(Intent.EXTRA_CHANGED_PACKAGE_LIST)?.toSet().orEmpty()
             changed(packages)
         }

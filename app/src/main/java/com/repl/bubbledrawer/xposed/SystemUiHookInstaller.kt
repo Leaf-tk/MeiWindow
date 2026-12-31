@@ -2,6 +2,11 @@ package com.repl.bubbledrawer.xposed
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.MessageQueue
+import android.os.Process
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -9,55 +14,62 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Port of the reference hook/SystemUiHookInstaller.kt :11-61: hook
- * `com.android.systemui.SystemUIApplication.onCreate`; after the real onCreate
- * proceeds, `chain.thisObject` IS the SystemUI Application (a Context, :28) —
- * start the corner SPY monitor with it, exactly once.
+ * `com.android.systemui.application.impl.SystemUIApplicationImpl.onCreate` (falling back
+ * to AOSP `SystemUIApplication`); after the real onCreate proceeds, `chain.thisObject`
+ * IS the SystemUI Application (a Context) — start the corner monitor and defer
+ * non-boot-critical hooks off the startup critical path.
  */
 class SystemUiHookInstaller(
     private val module: XposedModule,
     private val prefs: SharedPreferences,
 ) {
     private val bound = AtomicBoolean(false)
+    private val deferredStarted = AtomicBoolean(false)
+    @Volatile
+    private var disposed = false
+
     private var inputMonitor: CornerInputMonitor? = null
     private var appClassLoader: ClassLoader? = null
     private var flymeController: com.repl.bubbledrawer.launch.FlymeFreeformController? = null
     private var contactBar: com.repl.bubbledrawer.contactbar.ContactBarController? = null
+    private var lightOpenSystemUi: LightOpenSystemUi? = null
+    private var initThread: HandlerThread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var idleHandler: MessageQueue.IdleHandler? = null
+    private var deferredFallbackTask: Runnable? = null
 
     /**
      * captured when the Application first runs — needed to rebuild after a hot reload.
-     * `@Volatile`：写在 `SystemUIApplicationImpl.attachBaseContext` 的钩子里（Binder/主线程各有可能），
+     * `@Volatile`：写在 `SystemUIApplicationImpl.onCreate` 的钩子里，
      * 读发生在轻量打开的钩子线程上，不能靠"碰巧可见"。
      */
     @Volatile
     private var appContext: Context? = null
 
     fun install(classLoader: ClassLoader) {
-        // Keep the resolved classloader for the back-gesture corner gate below.
+        // Keep the resolved classloader for deferred hooks below.
         appClassLoader = classLoader
-        // Install hooks for Flyme-style lightweight freeform window
+        // Only install boot-critical capture hooks synchronously at package-ready time;
+        // the remaining freeform/lightopen/back-guard hooks run after Application.onCreate.
         runCatching {
-            com.repl.bubbledrawer.launch.FlymeFreeformController.installHooks(module, prefs, classLoader)
+            com.repl.bubbledrawer.launch.FlymeFreeformController.installBootCriticalHooks(module, classLoader)
         }.onFailure {
             module.log(Log.WARN, TAG, "FLYME_FREEFORM_HOOKS_INSTALL_FAILED", it)
         }
         // 小窗底部联系人条的数据源: the process-wide NotifPipeline (contactbar/RecentConversations).
         runCatching {
-            com.repl.bubbledrawer.contactbar.RecentConversations.installHooks(module, classLoader)
+            com.repl.bubbledrawer.contactbar.RecentConversations.installHooks(
+                module,
+                classLoader,
+                tryAcquireNow = false,
+            )
         }.onFailure {
             module.log(Log.WARN, TAG, "CONTACT_BAR_HOOKS_INSTALL_FAILED", it)
         }
-        // Which class creates the monitors that carry DO_NOT_PILFER (see the class docs) —
-        // read-only, and installed before ours exists so creation order is visible too.
-        MonitorCreationObserver(module) { priority, message, error ->
-            module.log(priority, TAG, message, error)
-        }.install(classLoader)
-        // AOSP SystemUI names its Application com.android.systemui.SystemUIApplication
-        // (reference SystemUiHookInstaller.kt:59). HyperOS 17.03 does NOT have that
-        // class at all — its manifest declares the application as
-        // com.android.systemui.application.impl.SystemUIApplicationImpl
-        // (decompiled out/SystemUI1703_src/resources/AndroidManifest.xml:356, class
-        // extends Application, public final void onCreate() :65/:155). Try candidates.
+        // HyperOS 17.03 declares com.android.systemui.application.impl.SystemUIApplicationImpl;
+        // try it first to avoid unnecessary ClassNotFoundException + WARN stack traces.
         var installed = false
+        val failures = StringBuilder()
         for ((index, candidate) in APPLICATION_CLASS_CANDIDATES.withIndex()) {
             try {
                 val applicationClass = classLoader.loadClass(candidate)
@@ -73,7 +85,7 @@ class SystemUiHookInstaller(
                         }
                         val result = chain.proceed()
                         if (context != null && bound.compareAndSet(false, true)) {
-                            startInputMonitor(context)
+                            startInputMonitor(context, deferred = true)
                         }
                         result
                     }
@@ -81,12 +93,14 @@ class SystemUiHookInstaller(
                 installed = true
                 break
             } catch (exception: ReflectiveOperationException) {
-                module.log(Log.WARN, TAG, "SYSTEMUI_APPLICATION_TARGET_UNAVAILABLE_$candidate", exception)
+                failures.append(candidate).append(": ").append(exception).append("; ")
             } catch (exception: LinkageError) {
-                module.log(Log.WARN, TAG, "SYSTEMUI_APPLICATION_TARGET_LINKAGE_FAILED_$candidate", exception)
+                failures.append(candidate).append(": ").append(exception).append("; ")
             }
         }
-        if (!installed) module.log(Log.ERROR, TAG, "SYSTEMUI_NO_APPLICATION_HOOKABLE")
+        if (!installed) {
+            module.log(Log.ERROR, TAG, "SYSTEMUI_NO_APPLICATION_HOOKABLE $failures")
+        }
     }
 
     /**
@@ -96,14 +110,28 @@ class SystemUiHookInstaller(
      * so [reinstall] can bind again.
      */
     fun dispose() {
+        disposed = true
+        deferredFallbackTask?.let { mainHandler.removeCallbacks(it) }
+        deferredFallbackTask = null
+        idleHandler?.let { handler ->
+            runCatching { mainHandler.looper.queue.removeIdleHandler(handler) }
+        }
+        idleHandler = null
+        initThread?.quitSafely()
+        initThread = null
+        mainHandler.removeCallbacksAndMessages(null)
+        runCatching { lightOpenSystemUi?.dispose() }
+        lightOpenSystemUi = null
         runCatching { com.repl.bubbledrawer.launch.FlymeFreeformController.freeformObserver = null }
         runCatching { contactBar?.dispose() }
         contactBar = null
         runCatching { flymeController?.dispose() }
         flymeController = null
+        runCatching { com.repl.bubbledrawer.launch.FlymeFreeformController.disposeStaticPrefsCache() }
         runCatching { inputMonitor?.dispose() }
         inputMonitor = null
         bound.set(false)
+        deferredStarted.set(false)
         module.log(Log.INFO, TAG, "SYSTEMUI_CORNER_DISPOSED_FOR_HOT_RELOAD")
     }
 
@@ -115,47 +143,49 @@ class SystemUiHookInstaller(
      */
     fun reinstall(context: Context) {
         appContext = context
-        appClassLoader = appClassLoader ?: context.classLoader
+        val loader = appClassLoader ?: context.classLoader
+        appClassLoader = loader
         if (bound.compareAndSet(false, true)) {
             module.log(Log.INFO, TAG, "SYSTEMUI_CORNER_REINSTALLED_AFTER_HOT_RELOAD")
-            startInputMonitor(context)
+            startInputMonitor(context, deferred = false)
         } else {
             module.log(Log.WARN, TAG, "SYSTEMUI_CORNER_REINSTALL_ALREADY_BOUND")
         }
-        // The METHOD hooks have to be re-registered too, not just the runtime. A hot reload (what
-        // `adb install -r` triggers with autoHotReload) drops every hook of the old generation and
-        // `install()` — the only other place that installs them — never runs again in this process, so
-        // after any install every Flyme-style freeform hook (遮罩 / 居中 / 手势 / 联系人条) silently
-        // stopped working until the next SystemUI restart. That is indistinguishable from "the feature
-        // is broken" while looking at the phone, which is exactly how it was reported.
+        // Re-register ALL method hooks immediately on hot reload (the reload itself already runs
+        // off the main thread on a live SystemUI process).
         runCatching {
             com.repl.bubbledrawer.launch.FlymeFreeformController.installHooks(
                 module,
                 prefs,
-                appClassLoader ?: context.classLoader,
+                loader,
             )
         }.onFailure {
             module.log(Log.WARN, TAG, "FLYME_FREEFORM_HOOKS_REINSTALL_FAILED", it)
         }
-        // 联系人条的数据源也是方法 hook（`NotifPipeline` 的构造 + `addCollectionListener`），
-        // 同样属于"换代就没了"的那一半：少了它，条上只剩启动那一刻的记忆，之后任何通知都进不来
-        // —— 设备日志上就是 `CONTACT_BAR_HIDE reason=NO_CONTACTS` 一直重复，看起来像"功能没做"。
-        // （`startInputMonitor` 只建了 ContactBarController，它负责摆窗口，不负责收通知。）
         runCatching {
             com.repl.bubbledrawer.contactbar.RecentConversations.installHooks(
                 module,
-                appClassLoader ?: context.classLoader,
+                loader,
+                tryAcquireNow = true,
             )
         }.onFailure {
             module.log(Log.WARN, TAG, "CONTACT_BAR_HOOKS_REINSTALL_FAILED", it)
+        }
+        runCatching {
+            LightOpenSystemUi(module, prefs) { capturedContext() }
+                .also { lightOpenSystemUi = it }
+                .install(loader)
+        }.onFailure {
+            module.log(Log.WARN, TAG, "HOT_RELOAD_LIGHT_OPEN_FAILED", it)
         }
     }
 
     /** The Application Context captured at first start — handed to the next generation. */
     fun capturedContext(): Context? = appContext
 
-    private fun startInputMonitor(context: Context) {
+    private fun startInputMonitor(context: Context, deferred: Boolean) {
         appContext = context
+        val loader = appClassLoader ?: context.classLoader
         try {
             val monitor = CornerInputMonitor(context, prefs) { priority, message, error ->
                 module.log(priority, TAG, message, error)
@@ -164,7 +194,7 @@ class SystemUiHookInstaller(
 
             // Wire FlymeFreeformController for Flyme-style lightweight window features
             val freeformCtrl = com.repl.bubbledrawer.launch.FlymeFreeformController(
-                module, prefs, context, appClassLoader ?: context.classLoader
+                module, prefs, context, loader,
             )
             flymeController = freeformCtrl
             freeformCtrl.pilferCallback = { monitor.pilfer() }
@@ -180,26 +210,36 @@ class SystemUiHookInstaller(
             // 聚合支付（QuickPay）的执行入口：面板点击 / App 端广播都经这个触发器进控制器。
             com.repl.bubbledrawer.contactbar.quickPayTrigger = { bar.showAggregateQuickPay() }
 
-            monitor.start()
+            if (deferred) {
+                mainHandler.post { if (!disposed) monitor.start() }
+            } else {
+                monitor.start()
+            }
             module.log(
                 Log.INFO,
                 TAG,
-                // Ask the monitor, do not guess: `start()` applies the settings (and therefore
-                // brings the gesture monitor up) on the MAIN thread, so on the hot-reload entry
-                // point this line runs before the transport exists — reading `monitorActive`
-                // here printed `spy-view-fallback` for a monitor that came up 8 ms later, and
-                // the diagnostics page repeated that as a failure.
                 "SYSTEMUI_CORNER_READY transport=" + monitor.transport,
             )
-            // Only arbitration left after the transport switch: keep the native back
-            // handler's commit out of a corner stroke the drawer claimed for itself.
-            val guard = BackGestureGuard(
-                module,
-                { monitor.isCornerCommitWindow() },
-            ) { priority, message, error ->
-                module.log(priority, TAG, message, error)
+
+            if (deferred) {
+                scheduleDeferredInit(loader, monitor, freeformCtrl, bar)
+            } else {
+                runCatching {
+                    BackGestureGuard(
+                        module,
+                        { monitor.isCornerCommitWindow() },
+                    ) { priority, message, error ->
+                        module.log(priority, TAG, message, error)
+                    }.install(loader)
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "BACK_COMMIT_GUARD_INSTALL_FAILED", it)
+                }
+                Thread {
+                    if (disposed) return@Thread
+                    runCatching { freeformCtrl.initAsync() }
+                    mainHandler.post { if (!disposed) bar.observeInitialNotifications() }
+                }.start()
             }
-            guard.install(appClassLoader ?: context.classLoader)
         } catch (exception: ReflectiveOperationException) {
             module.log(Log.WARN, TAG, "SYSTEMUI_CORNER_SPY_API_UNAVAILABLE", exception)
         } catch (exception: RuntimeException) {
@@ -209,13 +249,97 @@ class SystemUiHookInstaller(
         }
     }
 
+    private fun scheduleDeferredInit(
+        loader: ClassLoader,
+        monitor: CornerInputMonitor,
+        freeformCtrl: com.repl.bubbledrawer.launch.FlymeFreeformController,
+        bar: com.repl.bubbledrawer.contactbar.ContactBarController,
+    ) {
+        val trigger = Runnable {
+            if (!disposed && deferredStarted.compareAndSet(false, true)) {
+                deferredFallbackTask?.let { mainHandler.removeCallbacks(it) }
+                deferredFallbackTask = null
+                idleHandler?.let { handler ->
+                    runCatching { mainHandler.looper.queue.removeIdleHandler(handler) }
+                }
+                idleHandler = null
+                runDeferredInit(loader, monitor, freeformCtrl, bar)
+            }
+        }
+        val idle = MessageQueue.IdleHandler {
+            trigger.run()
+            false
+        }
+        idleHandler = idle
+        deferredFallbackTask = trigger
+        val register = Runnable {
+            if (!disposed && !deferredStarted.get()) {
+                runCatching { Looper.myQueue().addIdleHandler(idle) }
+                mainHandler.postDelayed(trigger, DEFERRED_INIT_FALLBACK_MS)
+            }
+        }
+        if (Looper.myLooper() == mainHandler.looper) {
+            register.run()
+        } else {
+            mainHandler.post(register)
+        }
+    }
+
+    private fun runDeferredInit(
+        loader: ClassLoader,
+        monitor: CornerInputMonitor,
+        freeformCtrl: com.repl.bubbledrawer.launch.FlymeFreeformController,
+        bar: com.repl.bubbledrawer.contactbar.ContactBarController,
+    ) {
+        val thread = HandlerThread("bubbledrawer-init", Process.THREAD_PRIORITY_BACKGROUND)
+        initThread = thread
+        thread.start()
+        Handler(thread.looper).post {
+            try {
+                if (disposed) return@post
+                runCatching {
+                    com.repl.bubbledrawer.launch.FlymeFreeformController
+                        .installDeferredHooks(module, prefs, loader)
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "FLYME_FREEFORM_DEFERRED_HOOKS_FAILED", it)
+                }
+                if (disposed) return@post
+                runCatching {
+                    LightOpenSystemUi(module, prefs) { capturedContext() }
+                        .also { lightOpenSystemUi = it }
+                        .install(loader)
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "LIGHT_OPEN_SYSTEMUI_INSTALL_FAILED", it)
+                }
+                if (disposed) return@post
+                runCatching {
+                    BackGestureGuard(
+                        module,
+                        { monitor.isCornerCommitWindow() },
+                    ) { priority, message, error ->
+                        module.log(priority, TAG, message, error)
+                    }.install(loader)
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "BACK_COMMIT_GUARD_INSTALL_FAILED", it)
+                }
+                if (disposed) return@post
+                runCatching { freeformCtrl.initAsync() }
+                mainHandler.post { if (!disposed) bar.observeInitialNotifications() }
+            } finally {
+                if (initThread === thread) initThread = null
+                thread.quitSafely()
+            }
+        }
+    }
+
     private companion object {
         const val TAG = "BubbleDrawer"
+        const val DEFERRED_INIT_FALLBACK_MS = 600L
 
-        /** AOSP first (vanilla ROMs, reference target), HyperOS/MIUI 17 impl second. */
+        /** HyperOS/MIUI 17 impl first (primary target), vanilla AOSP second. */
         val APPLICATION_CLASS_CANDIDATES = listOf(
-            "com.android.systemui.SystemUIApplication",
             "com.android.systemui.application.impl.SystemUIApplicationImpl",
+            "com.android.systemui.SystemUIApplication",
         )
     }
 }

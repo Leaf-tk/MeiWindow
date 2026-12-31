@@ -1,8 +1,5 @@
 package com.repl.bubbledrawer.pinyin
 
-import java.text.Collator
-import java.util.Locale
-
 /**
  * Sort keys / comparators for the pinned-app list.
  *
@@ -38,6 +35,9 @@ object AppSortKey {
             .mapNotNull { it.target.firstOrNull()?.uppercaseChar() }
             .joinToString("")
 
+    /** Compute both `(sortKey, initials)` in one pinyin conversion pass. */
+    fun compute(label: String): Pair<String, String> = HanziToPinyin.sortKeyAndInitials(label)
+
     /** Section letter for a sort key: uppercase first char; digits AND symbols bucket "#" (the
      * index bar's tail glyph — the old "0" bucket is folded in per UI refactor). */
     fun groupOf(sortKey: String): String {
@@ -47,9 +47,6 @@ object AppSortKey {
             else -> "#"
         }
     }
-
-    private val chineseCollator: Collator? =
-        Collator.getAvailableLocales().firstOrNull { it.language == "zh" }?.let { Collator.getInstance(it) }
 
     /**
      * `C7094a.m25030b(true)` semantics (:15-24): order by usage count desc,

@@ -24,19 +24,25 @@ import com.repl.bubbledrawer.lightopen.LightOpenSettings
  * 调用点是"用户点通知/长按磁贴/发起跳转"这种低频事件，代价可以忽略；好处是自愈 ——
  * 镜像晚到也好、监听器没回调也好，最多 2 秒后就会用上真实配置。
  */
-class LightOpenWatcher(private val prefs: SharedPreferences) {
+class LightOpenWatcher(
+    private val prefs: SharedPreferences,
+    private val clock: () -> Long = SystemClock::uptimeMillis,
+) {
 
     @Volatile
     private var cached: LightOpenSettings = read()
 
     @Volatile
-    private var lastReadUptime: Long = SystemClock.uptimeMillis()
+    private var lastReadUptime: Long = clock()
+
+    @Volatile
+    private var dirty = false
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         // 名单与六个开关都在这几个键里；其它键（贴边、扇形……）变化不重建。
+        // 仅标记脏位，避免批量镜像写入时重复解析。
         if (key == null || key.startsWith(LIGHT_OPEN_KEY_PREFIX)) {
-            cached = read()
-            lastReadUptime = SystemClock.uptimeMillis()
+            dirty = true
         }
     }
 
@@ -45,8 +51,9 @@ class LightOpenWatcher(private val prefs: SharedPreferences) {
     }
 
     fun current(): LightOpenSettings {
-        val now = SystemClock.uptimeMillis()
-        if (!cached.enabled || now - lastReadUptime >= REREAD_INTERVAL_MS) {
+        val now = clock()
+        if (dirty || now - lastReadUptime >= REREAD_INTERVAL_MS) {
+            dirty = false
             lastReadUptime = now
             cached = read()
         }
@@ -55,12 +62,16 @@ class LightOpenWatcher(private val prefs: SharedPreferences) {
 
     /** 重新读一次（installer 在装载时调用一次，确保热重载后拿到最新值）。 */
     fun refresh(): LightOpenSettings = read().also {
+        dirty = false
         cached = it
-        lastReadUptime = SystemClock.uptimeMillis()
+        lastReadUptime = clock()
     }
 
-    private fun read(): LightOpenSettings =
-        RemotePrefs.lightOpenSettings(RemotePrefs.read(prefs))
+    fun close() {
+        runCatching { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    private fun read(): LightOpenSettings = RemotePrefs.readLightOpen(prefs)
 
     private companion object {
         const val LIGHT_OPEN_KEY_PREFIX = "light_open_"

@@ -53,6 +53,10 @@ class PinManageModel(
     private val onPinnedOrderChange: (List<PinnedKey>) -> Unit = {},
     private val isFunctionPackageAvailable: (String) -> Boolean = { true },
     mainDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main,
+    seedApps: ImmutableList<BubbleApp> = persistentListOf(),
+    seedRecommendations: List<BubbleApp> = emptyList(),
+    seedShortcuts: Pair<List<com.repl.bubbledrawer.shortcut.ShortcutItem>, List<com.repl.bubbledrawer.shortcut.ShortcutItem>>? = null,
+    private val shortcutsFresh: () -> Boolean = { false },
 ) {
     /** 0 = 应用 (Apps), 1 = 功能 (Shortcuts / Features) */
     var selectedTab: Int by mutableStateOf(initialTab)
@@ -85,7 +89,11 @@ class PinManageModel(
     var pinnedFunctionDetails: List<com.repl.bubbledrawer.shortcut.ShortcutItem> by mutableStateOf(emptyList())
         private set
 
+    private var availabilityVersion = 0
+    private val seededShortcuts = seedShortcuts != null
+
     fun refreshFunctionPins() {
+        availabilityVersion++
         functionPins = functionPinsOf()
         pinnedOrder = runCatching { pinnedOrderOf() }.getOrDefault(emptyList())
         pinnedFunctionDetails = runCatching { pinnedFunctionItems() }.getOrDefault(emptyList())
@@ -130,6 +138,12 @@ class PinManageModel(
     var functionTotal: Int by mutableStateOf(0)
         private set
 
+    private var memoAllAppShortcuts: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoAllDesktopShortcuts: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoAllPinnedDetails: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoAllAvailabilityVer = -1
+    private var memoAllResult: List<com.repl.bubbledrawer.shortcut.ShortcutItem> = emptyList()
+
     /**
      * 功能页的完整目录 = 自己枚举到的 + 宿主给的已选详情。
      *
@@ -139,36 +153,102 @@ class PinManageModel(
      */
     val allShortcuts: List<com.repl.bubbledrawer.shortcut.ShortcutItem>
         get() {
+            val curApp = appShortcuts
+            val curDesktop = desktopShortcuts
+            val curDetails = pinnedFunctionDetails
+            val curVer = availabilityVersion
+            if (curApp === memoAllAppShortcuts &&
+                curDesktop === memoAllDesktopShortcuts &&
+                curDetails === memoAllPinnedDetails &&
+                curVer == memoAllAvailabilityVer
+            ) {
+                return memoAllResult
+            }
             val list = mutableListOf<com.repl.bubbledrawer.shortcut.ShortcutItem>()
             val seen = mutableSetOf<String>()
-            for (item in appShortcuts + desktopShortcuts + pinnedFunctionDetails) {
-                if (seen.add(item.pinKey)) {
-                    if (com.repl.bubbledrawer.shortcut.FunctionFanItems.isAvailable(item, isFunctionPackageAvailable)) {
-                        list.add(item)
-                    }
+            for (item in curApp) {
+                if (seen.add(item.pinKey) && com.repl.bubbledrawer.shortcut.FunctionFanItems.isAvailable(item, isFunctionPackageAvailable)) {
+                    list.add(item)
                 }
             }
+            for (item in curDesktop) {
+                if (seen.add(item.pinKey) && com.repl.bubbledrawer.shortcut.FunctionFanItems.isAvailable(item, isFunctionPackageAvailable)) {
+                    list.add(item)
+                }
+            }
+            for (item in curDetails) {
+                if (seen.add(item.pinKey) && com.repl.bubbledrawer.shortcut.FunctionFanItems.isAvailable(item, isFunctionPackageAvailable)) {
+                    list.add(item)
+                }
+            }
+            memoAllAppShortcuts = curApp
+            memoAllDesktopShortcuts = curDesktop
+            memoAllPinnedDetails = curDetails
+            memoAllAvailabilityVer = curVer
+            memoAllResult = list
             return list
         }
+
+    private var memoPinKeys: List<String>? = null
+    private var memoPinAppShortcuts: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoPinDesktopShortcuts: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoPinDetails: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoPinSearching = false
+    private var memoPinQuery = ""
+    private var memoPinAvailabilityVer = -1
+    private var memoPinResult: List<com.repl.bubbledrawer.shortcut.ShortcutItem> = emptyList()
 
     /** 需求 3：从扇形面板打开的更多应用，只显示用户手动添加的功能 */
     val pinnedFunctions: List<com.repl.bubbledrawer.shortcut.ShortcutItem>
         get() {
+            val curKeys = functionPins
+            val curApp = appShortcuts
+            val curDesktop = desktopShortcuts
+            val curDetails = pinnedFunctionDetails
+            val curSearching = isSearching
+            val curQuery = searchQuery
+            val curVer = availabilityVersion
+            if (curKeys === memoPinKeys &&
+                curApp === memoPinAppShortcuts &&
+                curDesktop === memoPinDesktopShortcuts &&
+                curDetails === memoPinDetails &&
+                curSearching == memoPinSearching &&
+                curQuery == memoPinQuery &&
+                curVer == memoPinAvailabilityVer
+            ) {
+                return memoPinResult
+            }
             // [allShortcuts] 里已经含「自己枚举到的」与「宿主给的详情」两半，自己那份优先。
             // 两边都没有才退回占位项 —— 绝不让一条已选功能凭空消失（用户 2026-10-13 的报障）。
-            val known = (appShortcuts + desktopShortcuts + pinnedFunctionDetails)
-                .distinctBy { it.pinKey }.associateBy { it.pinKey }
-            val list = com.repl.bubbledrawer.shortcut.FunctionFanItems.resolve(
-                keys = functionPins,
+            val known = HashMap<String, com.repl.bubbledrawer.shortcut.ShortcutItem>(
+                curApp.size + curDesktop.size + curDetails.size,
+            )
+            for (item in curApp) known.putIfAbsent(item.pinKey, item)
+            for (item in curDesktop) known.putIfAbsent(item.pinKey, item)
+            for (item in curDetails) known.putIfAbsent(item.pinKey, item)
+            val resolved = com.repl.bubbledrawer.shortcut.FunctionFanItems.resolve(
+                keys = curKeys,
                 details = emptyList(),
                 isPackageAvailable = isFunctionPackageAvailable,
                 cached = { key -> known[key] },
             )
-            if (!isSearching || searchQuery.isBlank()) return list
-            val q = searchQuery.trim()
-            return list.filter {
-                it.label.contains(q, ignoreCase = true) || it.subLabel?.contains(q, ignoreCase = true) == true
+            val list = if (!curSearching || curQuery.isBlank()) {
+                resolved
+            } else {
+                val q = curQuery.trim()
+                resolved.filter {
+                    it.label.contains(q, ignoreCase = true) || it.subLabel?.contains(q, ignoreCase = true) == true
+                }
             }
+            memoPinKeys = curKeys
+            memoPinAppShortcuts = curApp
+            memoPinDesktopShortcuts = curDesktop
+            memoPinDetails = curDetails
+            memoPinSearching = curSearching
+            memoPinQuery = curQuery
+            memoPinAvailabilityVer = curVer
+            memoPinResult = list
+            return list
         }
 
     /**
@@ -182,6 +262,11 @@ class PinManageModel(
     private fun functionSortKey(appName: String): String =
         functionSortKeys.getOrPut(appName) { com.repl.bubbledrawer.pinyin.AppSortKey.of(appName) }
 
+    private var memoGrpAll: List<com.repl.bubbledrawer.shortcut.ShortcutItem>? = null
+    private var memoGrpSearching = false
+    private var memoGrpQuery = ""
+    private var memoGrpResult: List<AppFunctionGroup> = emptyList()
+
     /**
      * 需求 5：以应用名称为小标题作为分类，应用名称使用拼音排序。
      *
@@ -189,9 +274,15 @@ class PinManageModel(
      */
     val groupedFunctions: List<AppFunctionGroup>
         get() {
-            val query = if (isSearching) searchQuery.trim() else ""
+            val all = allShortcuts
+            val curSearching = isSearching
+            val curQuery = searchQuery
+            if (all === memoGrpAll && curSearching == memoGrpSearching && curQuery == memoGrpQuery) {
+                return memoGrpResult
+            }
+            val query = if (curSearching) curQuery.trim() else ""
             val groups = mutableMapOf<String, MutableList<com.repl.bubbledrawer.shortcut.ShortcutItem>>()
-            for (item in allShortcuts) {
+            for (item in all) {
                 // 聚合支付是内建功能，**不进**字母分组目录（用户 2026-10-24：不与快捷方式混排，
                 // 它在功能页有自己的独立格位）；但它可以被收藏，收藏区的解析（pinnedFunctions）照样用。
                 if (com.repl.bubbledrawer.shortcut.AggregatePayment.isEntry(item)) continue
@@ -201,25 +292,40 @@ class PinManageModel(
                 }
                 groups.getOrPut(appName) { mutableListOf() }.add(item)
             }
-            return groups.map { (appName, items) ->
+            val built = groups.map { (appName, items) ->
                 AppFunctionGroup(
                     appName = appName,
                     sortKey = functionSortKey(appName),
                     items = items,
                 )
             }.sortedBy { it.sortKey }
+            memoGrpAll = all
+            memoGrpSearching = curSearching
+            memoGrpQuery = curQuery
+            memoGrpResult = built
+            return built
         }
+
+    private var memoLettersGroups: List<AppFunctionGroup>? = null
+    private var memoLettersResult: List<String> = emptyList()
 
     val functionLetters: List<String>
         get() {
+            val groups = groupedFunctions
+            if (groups === memoLettersGroups) {
+                return memoLettersResult
+            }
             val list = mutableListOf<String>()
             list.add("★")
-            val lettersFromGroups = groupedFunctions.map { group ->
+            val lettersFromGroups = groups.map { group ->
                 val ch = group.sortKey.firstOrNull()?.uppercaseChar() ?: '#'
                 if (ch in 'A'..'Z') ch.toString() else "#"
             }.distinct()
             list.addAll(lettersFromGroups)
-            return list.distinct()
+            val result = list.distinct()
+            memoLettersGroups = groups
+            memoLettersResult = result
+            return result
         }
 
     /** false = view mode (tap launches); true = edit mode (tap pins, long-press drags). */
@@ -247,9 +353,27 @@ class PinManageModel(
         recommendExpanded = !recommendExpanded
     }
 
+    private var memoVisCells: List<Cell>? = null
+    private var memoVisPinsExp = false
+    private var memoVisRecExp = false
+    private var memoVisResult: List<Cell> = emptyList()
+
     /** 按当前折叠状态铺到界面上的 cell 列表（搜索不经过这里，搜索结果不折叠）。 */
     val visibleCells: List<Cell>
-        get() = Sections.visible(cells, pinsExpanded, recommendExpanded)
+        get() {
+            val curCells = cells
+            val curPins = pinsExpanded
+            val curRec = recommendExpanded
+            if (curCells === memoVisCells && curPins == memoVisPinsExp && curRec == memoVisRecExp) {
+                return memoVisResult
+            }
+            val result = Sections.visible(curCells, curPins, curRec)
+            memoVisCells = curCells
+            memoVisPinsExp = curPins
+            memoVisRecExp = curRec
+            memoVisResult = result
+            return result
+        }
 
     var cells: List<Cell> by mutableStateOf(emptyList())
         private set
@@ -303,17 +427,41 @@ class PinManageModel(
         (pinnedKeys ?: pinsOf().map { "${it.packageName}#${it.userId}" }.toSet())
             .contains("${app.packageName}#${app.userId}")
 
+    private var memoDispCells: List<Cell>? = null
+    private var memoDispApps: ImmutableList<BubbleApp>? = null
+    private var memoDispSearching = false
+    private var memoDispQuery = ""
+    private var memoDispResult: List<Cell> = emptyList()
+
     val displayedCells: List<Cell>
         get() {
-            if (!isSearching || searchQuery.isBlank()) {
-                return cells
+            val curCells = cells
+            val curApps = apps
+            val curSearching = isSearching
+            val curQuery = searchQuery
+            if (curCells === memoDispCells &&
+                curApps === memoDispApps &&
+                curSearching == memoDispSearching &&
+                curQuery == memoDispQuery
+            ) {
+                return memoDispResult
             }
-            val matched = com.repl.bubbledrawer.pinyin.AppSearch.filter(apps, searchQuery)
-
-            if (matched.isEmpty()) {
-                return listOf(Cell.Label("无搜索结果"))
+            val result = if (!curSearching || curQuery.isBlank()) {
+                curCells
+            } else {
+                val matched = com.repl.bubbledrawer.pinyin.AppSearch.filter(curApps, curQuery)
+                if (matched.isEmpty()) {
+                    listOf(Cell.Label("无搜索结果"))
+                } else {
+                    listOf(Cell.Label("搜索结果")) + matched.map { Cell.App(it, "搜索结果") }
+                }
             }
-            return listOf(Cell.Label("搜索结果")) + matched.map { Cell.App(it, "搜索结果") }
+            memoDispCells = curCells
+            memoDispApps = curApps
+            memoDispSearching = curSearching
+            memoDispQuery = curQuery
+            memoDispResult = result
+            return result
         }
 
     /**
@@ -342,18 +490,36 @@ class PinManageModel(
     @MainThread
     fun reload() {
         val generation = ++reloadGeneration
+        availabilityVersion++
         // 应用列表与功能快捷方式互不依赖：并行加载。功能页首屏不必等 AppRepository 枚举完
         // 几百个应用图标才开始解析 shortcuts.xml/缓存。
         scope.launch {
             val loaded = loadApps()
             if (generation != reloadGeneration) return@launch
-            apps = loaded
-            rebuild()
-            // 键与详情一起刷新（详情决定「面板能不能把已选功能画出来」，见 allShortcuts）。
-            refreshFunctionPins()
+            if (loaded === apps && apps.isNotEmpty() && cells.isNotEmpty()) {
+                val currentPins = pinsOf()
+                val (enabled, count) = recommendConfig()
+                refreshFunctionPins()
+                if (currentPins != pinnedAppRefs ||
+                    enabled != lastRecommendEnabled ||
+                    count != lastRecommendCount ||
+                    (enabled && loadRecommendations != null && lastRecommendations.isEmpty())
+                ) {
+                    rebuild(pins = currentPins)
+                }
+            } else {
+                apps = loaded
+                rebuild()
+                // 键与详情一起刷新（详情决定「面板能不能把已选功能画出来」，见 allShortcuts）。
+                refreshFunctionPins()
+            }
         }
-        scope.launch {
-            loadShortcuts?.let { loader -> loadFunctionShortcuts(loader) }
+        val skipShortcutScan = seededShortcuts && shortcutsFresh() &&
+            (appShortcuts.isNotEmpty() || desktopShortcuts.isNotEmpty())
+        if (!skipShortcutScan) {
+            scope.launch {
+                loadShortcuts?.let { loader -> loadFunctionShortcuts(loader) }
+            }
         }
     }
 
@@ -615,6 +781,8 @@ class PinManageModel(
 
     /** 上一次异步算出的推荐列表缓存：让 [rebuild] 能先同步落盘最新收藏，再异步刷新推荐。 */
     private var lastRecommendations: List<BubbleApp> = emptyList()
+    private var lastRecommendEnabled = false
+    private var lastRecommendCount = -1
 
     /**
      * Rebuild the cell list.
@@ -669,6 +837,8 @@ class PinManageModel(
     ) {
         pinnedKeys = pinned
         pinnedAppRefs = pins
+        lastRecommendEnabled = enabled
+        lastRecommendCount = count
         cells = Sections.build(
             all = apps,
             pins = pins,
@@ -682,6 +852,34 @@ class PinManageModel(
 
     /** 每次重建的序号：只有最新那次的异步结果可以落地（见 [rebuild]）。 */
     private var rebuildGeneration = 0
+
+    init {
+        if (seedShortcuts != null) {
+            appShortcuts = seedShortcuts.first
+            desktopShortcuts = seedShortcuts.second
+            val count = seedShortcuts.first.size + seedShortcuts.second.size
+            functionLoaded = count
+            functionTotal = count
+        }
+        if (seedApps.isNotEmpty()) {
+            apps = seedApps
+            lastRecommendations = seedRecommendations
+            refreshFunctionPins()
+            val (enabled, count) = recommendConfig()
+            val currentPins = pinsOf()
+            val pinned = currentPins.mapTo(HashSet(currentPins.size)) { "${it.packageName}#${it.userId}" }
+            val availableKeys = seedApps.mapTo(HashSet(seedApps.size)) { "${it.packageName}#${it.userId}" }
+            val initialRecs = if (enabled) {
+                seedRecommendations.filter {
+                    val key = "${it.packageName}#${it.userId}"
+                    key in availableKeys && key !in pinned
+                }
+            } else {
+                emptyList()
+            }
+            applyCells(currentPins, pinned, enabled, count, initialRecs)
+        }
+    }
 
     /** Detach from the (foreign, long-lived) host process. */
     fun release() {

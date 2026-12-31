@@ -115,6 +115,9 @@ object AppEnumProbe {
             .invoke(null) as? String
     }.getOrNull()
 
+    /** One-line prefs summary with zero PackageManager IPC (used at startup for diagnostics). */
+    fun formatPrefsLine(snap: RemotePrefs.Snapshot): String = "PROBE prefs[${flymePrefs(snap)}]"
+
     /** The freeform keys the live SystemUI branches on — the ones a lost push makes lie. */
     private fun flymePrefs(snap: RemotePrefs.Snapshot?): String {
         if (snap == null) return "UNREADABLE"

@@ -91,8 +91,14 @@ class FanHost(
      *  (our layouts, dimens, drawables). */
     private val moduleContext: Context? = ModuleResources.packageContext(host)
     private val context: Context = moduleContext?.let { ModuleResources.FanContext(host, it) } ?: host
+    private val prefsCache = RemotePrefsCache(prefs)
 
-    private val repo = AppRepository(context, cloneBadge = { RemotePrefs.read(prefs).cloneBadge })
+    private val repo = AppRepository(
+        context,
+        cloneBadge = { prefsCache.get().cloneBadge },
+        iconDp = { prefsCache.get().panelIconDp },
+        priorityPins = { pinStore.pins() },
+    )
 
     /**
      * Pin persistence inside SystemUI (方案 B panel writes).
@@ -457,7 +463,7 @@ class FanHost(
 
     private val strategy = ILaunchStrategy { ctx, app ->
         // freeform toggle from the same prefs the monitor watches (remote group)
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         (if (snap.freeform) FreeformLaunchStrategy(freeformTrigger()) else FullscreenLaunchStrategy()).launch(ctx, app)
     }
 
@@ -540,11 +546,12 @@ class FanHost(
     private var scrim: View? = null
     private var canvas: FrameLayout? = null
     private var fanWindowsUp = false
+    private var fanClosing = false
 
     private val timeout = Runnable {
         // 自动收起（用户 2026-10-10 新增的设置项）：只在扇形还开着、且设置仍要求自动收起时生效
         // —— 用户可能在计时期间把滑块拖到「不自动收起」。
-        if (dock.isBusy && RemotePrefs.read(prefs).fanAutoRetractSec > 0) retract("AUTO_TIMEOUT")
+        if (dock.isBusy && prefsCache.get().fanAutoRetractSec > 0) retract("AUTO_TIMEOUT")
     }
     private var screenOffReceiver: android.content.BroadcastReceiver? = null
     private var unlockReceiver: android.content.BroadcastReceiver? = null
@@ -556,11 +563,12 @@ class FanHost(
         kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob(),
     )
     private var appCatalogObserver: AppCatalogObserver? = null
+    private val warmingUp = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var destroyed = false
 
     init {
         if (moduleContext == null) logger(Log.ERROR, "FAN_MODULE_CONTEXT_FAILED", null)
-        val initialSnap = RemotePrefs.read(prefs)
+        val initialSnap = prefsCache.get()
         pressureDetector.isEnabled = initialSnap.fanPressurePageTurn
         // 阈值只有一个来源：校准值优先、否则灵敏度预设（RemotePrefs.pressureThresholdFor）——
         // 以前这里直接取 sensitivityToThreshold，加了校准以后再那样写就会把校准值盖掉。
@@ -587,15 +595,19 @@ class FanHost(
                 else -> {
                     // 快捷方式不是应用：走 ShortcutRepository（LauncherApps/Intent 两条路），小窗开关从远程组读
                     // —— 默认参数会去读 App 进程才有的设置，hook 进程读到的是系统界面自己的 cfg。
-                    ShortcutRepository.launchShortcut(host, item, RemotePrefs.read(prefs).freeform)
+                    ShortcutRepository.launchShortcut(host, item, prefsCache.get().freeform)
                 }
             }
         }
         appCatalogObserver = AppCatalogObserver(host, repo) {
             reloadApps("PACKAGE_CHANGE", forceShortcuts = true)
         }
-        reloadApps("INIT")
         registerUnlockReceiver()
+        if (AppRepository.userUnlocked(host)) {
+            warmUpAfterUnlock("INIT")
+        } else {
+            logger(Log.INFO, "BOOT_LOCKED_DEFER_WARMUP", null)
+        }
         // pins edits while the fan is open → live rebind (reference :85-96 watch pattern)
         pinsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == PrefsPinBackend.KEY || key == PrefsPinBackend.KEY_REV) {
@@ -687,7 +699,7 @@ class FanHost(
                 // 非同步的会话状态（deltas/attempts）—— 让它在别的线程上跑，轻则崩系统界面，
                 // 重则和主线程的 handleCalibrationPress 交错，静默把样本算坏。
                 mainHandler.post {
-                    if (RemotePrefs.read(prefs).fanPressureCalibrationActive) {
+                    if (prefsCache.get().fanPressureCalibrationActive) {
                         startCalibration("REQUEST")
                     } else {
                         cancelCalibration("REQUEST")
@@ -698,7 +710,7 @@ class FanHost(
                 key == RemotePrefs.KEY_FAN_PRESSURE_CALIBRATED ||
                 key == RemotePrefs.KEY_FAN_PRESSURE_CALIBRATED_HPA
             ) {
-                val snap = RemotePrefs.read(prefs)
+                val snap = prefsCache.get()
                 pressureDetector.isEnabled = snap.fanPressurePageTurn
                 pressureDetector.thresholdHpa = RemotePrefs.pressureThresholdFor(snap)
             }
@@ -712,6 +724,19 @@ class FanHost(
         // Direct broadcast receiver from App (e.g. PinManageActivity in settings app)
         val syncFromApp = object : android.content.BroadcastReceiver() {
             override fun onReceive(c: Context?, intent: Intent?) {
+                val action = intent?.action
+                if (action == com.repl.bubbledrawer.shortcut.ShortcutBridge.ACTION_REQUEST_REFRESH) {
+                    if (!isFromModuleApp(this)) {
+                        logger(
+                            Log.WARN,
+                            "SHORTCUT_REFRESH_REJECTED uid=${runCatching { sentFromUid }.getOrNull()}",
+                            null,
+                        )
+                        return
+                    }
+                    scanShortcuts("REQUEST", force = true, refreshUi = true)
+                    return
+                }
                 // 这个 action 是导出的：不验发送方，任何应用都能用 pins="" / functions="" 把用户的
                 // 收藏洗掉（先写进 SystemUI 本地副本，再被读路径当成"本地更新"推回 App，永久生效）。
                 // 合法的发送方只有模块自己的 App 进程（SettingsStore.broadcastPins / broadcastFunctions）。
@@ -789,7 +814,10 @@ class FanHost(
         runCatching {
             host.registerReceiver(
                 syncFromApp,
-                IntentFilter(PinSyncReceiver.ACTION_TO_SYSTEMUI),
+                IntentFilter().apply {
+                    addAction(PinSyncReceiver.ACTION_TO_SYSTEMUI)
+                    addAction(com.repl.bubbledrawer.shortcut.ShortcutBridge.ACTION_REQUEST_REFRESH)
+                },
                 Context.RECEIVER_EXPORTED,
             )
         }.onSuccess { syncFromAppReceiver = syncFromApp }
@@ -827,9 +855,6 @@ class FanHost(
         runCatching {
             host.registerReceiver(r, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
         }.onSuccess { screenOffReceiver = r }
-
-        // 扇形第一次打开时补一次扫描；force=false 让 30s 扫描缓存挡掉重复的全量扫描。
-        scanShortcuts("INIT", force = false, delayMs = 2_000L)
     }
 
     /**
@@ -891,7 +916,7 @@ class FanHost(
     private fun registerUnlockReceiver() {
         if (unlockReceiver != null) return
         val r = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context?, i: Intent?) = reloadApps(i?.action ?: "UNLOCK")
+            override fun onReceive(c: Context?, i: Intent?) = warmUpAfterUnlock(i?.action ?: "UNLOCK")
         }
         runCatching {
             host.registerReceiver(
@@ -908,6 +933,53 @@ class FanHost(
         }.onFailure { logger(Log.WARN, "APP_LIST_RELOAD_ARM_FAILED", it) }
     }
 
+    /** Post-unlock idle warm-up: apps + icons, predictor training, Compose classes, then shortcuts. */
+    private fun warmUpAfterUnlock(reason: String) {
+        if (destroyed) return
+        if (!warmingUp.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val apps = runCatching { repo.all() }
+                    .onFailure { logger(Log.WARN, "APP_LIST_RELOAD_FAILED reason=$reason", it) }
+                    .getOrNull()
+                    ?: return@launch
+                logger(Log.INFO, "APP_LIST_RELOADED reason=$reason total=${apps.size}", null)
+                val snap = prefsCache.get()
+                if (snap.recommendEnabled && apps.isNotEmpty()) {
+                    val pinnedKeys = runCatching {
+                        pinStore.pins().mapTo(HashSet()) { "${it.packageName}#${it.userId}" }
+                    }.getOrDefault(emptySet())
+                    runCatching {
+                        com.repl.bubbledrawer.data.predict.AppPredictor.prewarm(
+                            host, apps, pinnedKeys, snap.recommendCount,
+                        )
+                    }.onFailure { logger(Log.WARN, "PREDICTOR_PREWARM_FAILED", it) }
+                }
+                PanelContentFactory.prewarmClasses()
+                mainHandler.post {
+                    if (destroyed) return@post
+                    val currentSnap = prefsCache.get()
+                    if (moreUp) {
+                        moreContent?.reload()
+                    } else if (dock.isBusy) {
+                        dock.show(
+                            currentCorner(), screenW(), screenH(),
+                            currentSnap.fanIconCount, currentSnap.fanRadiusDp, currentSnap.fanAutoFillRecommend,
+                            currentSnap.fanLayers, currentSnap.recommendEnabled, outerRadiusDpOf(currentSnap),
+                            preservePage = true,
+                        )
+                    }
+                }
+                kotlinx.coroutines.delay(800L)
+                if (!destroyed) {
+                    scanShortcuts(reason, force = false)
+                }
+            } finally {
+                warmingUp.set(false)
+            }
+        }
+    }
+
     /** Re-enumerate when the cached list cannot be trusted; rebind the open fan/panel. */
     private fun reloadApps(reason: String, forceShortcuts: Boolean = false) {
         if (destroyed) return
@@ -922,7 +994,7 @@ class FanHost(
             logger(Log.INFO, "APP_LIST_RELOADED reason=$reason total=$total", null)
             mainHandler.post {
                 if (destroyed) return@post
-                val snap = RemotePrefs.read(prefs)
+                val snap = prefsCache.get()
                 if (moreUp) {
                     // The panel is reading the old list: rebuild it in place.
                     moreContent?.reload()
@@ -984,7 +1056,7 @@ class FanHost(
         // The fan renders tiles from the cached list; if that list is the boot's locked-user
         // subset, refresh in the background so the NEXT stroke (and the 更多 panel) is whole.
         if (repo.cacheNeedsRefresh()) reloadApps("FAN_SHOW")
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         // 用户 2026-10-18 的两个开关：黑名单里的应用、横屏的第一次上滑 —— 都不弹扇形。
         // 拦掉之后必须让 forward() 把这一笔的后续事件也丢掉（见 fanSuppressed）。
         val blocked = suppressionReason(side, screenW, screenH, snap)
@@ -1080,7 +1152,7 @@ class FanHost(
                 // 0 秒 = **松手直接收起**（用户 2026-10-18：「在…不操作自动收起时间里滑块添加一个 0 秒，
                 // 即松手直接收起」）。以前 0 表示"永不收起"，所以这里要单独接一下：
                 // 放到队列尾部，让这一笔 UP 先把"点没点中某个格子"处理完（点中时它自己会收）。
-                if (RemotePrefs.read(prefs).fanAutoRetractSec <= 0) {
+                if (prefsCache.get().fanAutoRetractSec <= 0) {
                     mainHandler.post {
                         // retract() 自己会打 `FAN_RETRACT_ON_RELEASE`，这里不再重复一行。
                         if (dock.isBusy) retract("ON_RELEASE")
@@ -1101,7 +1173,7 @@ class FanHost(
 
     /** Re-bind the fan's tiles from the current pins/apps without waiting for a new stroke. */
     private fun rebindFanIfBusy() {
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         mainHandler.post {
             if (destroyed) return@post
             if (dock.isBusy) {
@@ -1164,7 +1236,7 @@ class FanHost(
             Log.INFO,
             "PRESSURE_CALIBRATION_STARTED reason=$reason timeoutMs=${PressureCalibration.SESSION_TIMEOUT_MS} " +
                 "sensor=${pressureDetector.pressureSensor?.name} periodUs=${pressureDetector.sensorPeriodUs} " +
-                "effective=${RemotePrefs.pressureThresholdFor(RemotePrefs.read(prefs))}",
+                "effective=${RemotePrefs.pressureThresholdFor(prefsCache.get())}",
             null,
         )
     }
@@ -1340,7 +1412,7 @@ class FanHost(
     private val calibrationAck = Runnable {
         val event = pendingTerminalEvent ?: return@Runnable
         pendingTerminalEvent = null
-        val stillPending = runCatching { RemotePrefs.read(prefs).fanPressureCalibrationActive }.getOrDefault(false)
+        val stillPending = runCatching { prefsCache.get().fanPressureCalibrationActive }.getOrDefault(false)
         if (!stillPending) return@Runnable
         val via = deliverCalibrationEvent(event)
         logger(
@@ -1460,7 +1532,7 @@ class FanHost(
      * (`GestureAppLauncher` :553-554), just once for the whole panel.
      */
     private fun maybeVibrateFanShown() {
-        if (!RemotePrefs.read(prefs).fanShowVibrate) return
+        if (!prefsCache.get().fanShowVibrate) return
         val vibrator = defaultVibrator()
         if (vibrator != null && vibrator.hasVibrator()) {
             val done = runCatching {
@@ -1490,7 +1562,7 @@ class FanHost(
         // ACTION_UP/CANCEL 分支处理，这里只负责"滑出后一直不动"的那种计时。
         mainHandler.removeCallbacks(timeout)
         if (!dock.isBusy) return
-        val sec = RemotePrefs.read(prefs).fanAutoRetractSec
+        val sec = prefsCache.get().fanAutoRetractSec
         if (sec <= 0) return
         mainHandler.postDelayed(timeout, sec * 1000L)
     }
@@ -1506,7 +1578,7 @@ class FanHost(
     private fun buildTile(item: GestureAppLauncher.AdapterItem): View {
         val res = context.resources
         // 图标大小/形状是用户设置（每次 bind 读一次；条目只有 5–7 个）。
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         val iconPx = (snap.fanIconDp * res.displayMetrics.density).toInt()
         val tile = SlideGestureItemView(context)
         tile.iconShape = snap.fanIconShape
@@ -1558,7 +1630,18 @@ class FanHost(
     // ---------------- windows (same pair as the legacy OverlayHost) ----------------
 
     private fun raiseFanWindows() {
-        if (fanWindowsUp) return
+        if (fanWindowsUp) {
+            if (fanClosing) {
+                fanClosing = false
+                scrim?.let {
+                    it.animate().cancel()
+                    it.alpha = 1f
+                }
+                ensureCalibrationHint()
+            }
+            return
+        }
+        fanClosing = false
         (dock.launcher.parent as? android.view.ViewGroup)?.removeView(dock.launcher)
 
         // scrim BELOW — pure dim, untouchable (framework small-window dim analogue)
@@ -1586,15 +1669,20 @@ class FanHost(
         wm.addView(c, fullScreenParams("bubble slide gesture", touchable = true))
         canvas = c
         fanWindowsUp = true
+        fanClosing = false
         // 校准会话进行中划出扇形 → 顶部的「n/5」提示跟着窗口一起上来。
         ensureCalibrationHint()
     }
 
     private fun fadeOutFanWindows() {
+        if (!fanWindowsUp || fanClosing) return
+        fanClosing = true
         val s = scrim
-        if (!fanWindowsUp) return
         if (s != null) {
-            s.animate().alpha(0f).setDuration(FADE).withEndAction { tearFanWindowsNow() }.start()
+            s.animate().cancel()
+            s.animate().alpha(0f).setDuration(FADE).withEndAction {
+                if (fanClosing) tearFanWindowsNow()
+            }.start()
         } else {
             tearFanWindowsNow()
         }
@@ -1602,6 +1690,7 @@ class FanHost(
 
     private fun tearFanWindowsNow() {
         mainHandler.removeCallbacks(timeout)
+        scrim?.animate()?.cancel()
         canvas?.let { runCatching { wm.removeViewImmediate(it) } }
         scrim?.let { runCatching { wm.removeViewImmediate(it) } }
         canvas = null
@@ -1609,6 +1698,7 @@ class FanHost(
         // 提示随 canvas 一起被移除了，只留引用没有意义（下次划出时 ensureCalibrationHint 会重建）。
         calibrationHint = null
         fanWindowsUp = false
+        fanClosing = false
     }
 
     /**
@@ -1646,13 +1736,14 @@ class FanHost(
             return true
         }
 
-        private fun doubleTapMode(): Boolean = RemotePrefs.read(prefs).fanDoubleTapDismiss
+        private fun doubleTapMode(): Boolean = prefsCache.get().fanDoubleTapDismiss
     }
 
     // ---------------- 更多应用 panel (方案 B: pinned on the current 小窗) ----------------
 
     private var moreCatcher: View? = null
     private var morePanel: FrameLayout? = null
+    private var fadingMorePanel: View? = null
     private var moreContent: PinManageModel? = null
     private var moreUp = false
     private var moreRect: Rect? = null
@@ -1678,9 +1769,14 @@ class FanHost(
         if (km?.isKeyguardLocked == true) return
         val pm = host.getSystemService(PowerManager::class.java)
         if (pm?.isInteractive == false) return
+        fadingMorePanel?.let { old ->
+            fadingMorePanel = null
+            old.animate().cancel()
+            runCatching { wm.removeViewImmediate(old) }
+        }
         // Placement is screen-centred and independent of whatever小窗 is open; the only
         // inputs are the two size sliders (see applyPanelSize).
-        val panelSnap = RemotePrefs.read(prefs)
+        val panelSnap = prefsCache.get()
         val rect = applyPanelSize(defaultPanelRect(), panelSnap)
         moreRect = Rect(rect)
 
@@ -1723,12 +1819,31 @@ class FanHost(
         // wrapper is still needed: it pins the window's DayNight resource resolution for
         // the View islands (LetterIndexBar) inside the Compose tree.
         val themed = ContextThemeWrapper(context, R.style.Theme_BubbleDrawer)
+        val cachedApps = if (!repo.cacheNeedsRefresh()) {
+            repo.cachedAll()
+        } else {
+            kotlinx.collections.immutable.persistentListOf()
+        }
+        val initialPins = if (cachedApps.isNotEmpty()) {
+            runCatching { pinStore.pins() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val initialPinnedKeys = initialPins.mapTo(HashSet(initialPins.size)) { "${it.packageName}#${it.userId}" }
+        val initialRecs = if (cachedApps.isNotEmpty() && panelSnap.recommendEnabled) {
+            com.repl.bubbledrawer.data.predict.AppPredictor.peekCachedRecommendations(
+                cachedApps, initialPinnedKeys, panelSnap.recommendCount,
+            )
+        } else {
+            emptyList()
+        }
+        val initialShortcuts = ShortcutRepository.peekCachedSplit()
         val content = PinManageModel(
             loadApps = { repo.all() },
             pinsOf = { pinStore.pins() },
             onOrderChange = { order -> pinStore.setPins(order) },
             recommendConfig = {
-                val snap = RemotePrefs.read(prefs)
+                val snap = prefsCache.get()
                 snap.recommendEnabled to snap.recommendCount
             },
             loadRecommendations = { all, pinned, count ->
@@ -1737,7 +1852,7 @@ class FanHost(
                 )
             },
             // 分身角标：面板里的图标与扇子同源（都按这次快照决定要不要叠角标）。
-            cloneBadge = RemotePrefs.read(prefs).cloneBadge,
+            cloneBadge = panelSnap.cloneBadge,
             loadShortcuts = { onProgress ->
                 com.repl.bubbledrawer.shortcut.ShortcutRepository.loadShortcuts(host, onProgress)
             },
@@ -1748,6 +1863,10 @@ class FanHost(
             pinnedOrderOf = { readPinnedOrder() },
             onPinnedOrderChange = { writePinnedOrder(it) },
             isFunctionPackageAvailable = repo::isPackageAvailable,
+            seedApps = cachedApps,
+            seedRecommendations = initialRecs,
+            seedShortcuts = initialShortcuts,
+            shortcutsFresh = { ShortcutRepository.isScanCacheFresh() },
         )
         // Panel window root FIRST, then the Compose content inside it: the view-tree
         // owners must be tagged on the window root too (see PanelContentFactory.create
@@ -1801,7 +1920,7 @@ class FanHost(
                 } else {
                     // 面板在 SystemUI 里：小窗开关必须从远程组读（见 ShortcutRepository.launchShortcut
                     // 的注释），启动后收起面板（与 PanelContentFactory 的默认行为一致）。
-                    ShortcutRepository.launchShortcut(host, item, RemotePrefs.read(prefs).freeform)
+                    ShortcutRepository.launchShortcut(host, item, prefsCache.get().freeform)
                 }
                 hideMorePanel()
             },
@@ -1840,11 +1959,14 @@ class FanHost(
                     " resolved=${content.pinnedFunctions.size}",
             )
         }
-        content.reload()
-        panel.animate().alpha(1f).setDuration(FADE).start()
         morePanel = panel
         moreContent = content
         moreUp = true
+        if (cachedApps.isNotEmpty()) {
+            content.onContentChanged?.invoke()
+        }
+        content.reload()
+        panel.animate().alpha(1f).setDuration(FADE).start()
         panelLog(
             "MORE_PANEL_SHOW " + rect.toShortString() + " screen=" + screenW() + "x" + screenH() +
                 " pct=" + panelSnap.panelWidthPct + "x" + panelSnap.panelHeightPct +
@@ -1873,17 +1995,23 @@ class FanHost(
         // （PinsSync.decide 的 pushBack）挡在门外：那次交接如果没送到 App，就再也没人补。
         pinsOverlay = null
         functionsOverlay = null
+        orderOverlay = null
         moreCatcher?.let { runCatching { wm.removeViewImmediate(it) } }
         moreCatcher = null
         val panel = morePanel
         morePanel = null
         if (panel == null) return
+        panel.animate().cancel()
         if (!animated) {
             runCatching { wm.removeViewImmediate(panel) }
             return
         }
+        fadingMorePanel = panel
         panel.animate().alpha(0f).setDuration(FADE)
-            .withEndAction { runCatching { wm.removeViewImmediate(panel) } }
+            .withEndAction {
+                if (fadingMorePanel === panel) fadingMorePanel = null
+                runCatching { wm.removeViewImmediate(panel) }
+            }
             .start()
         panelLog("MORE_PANEL_HIDE")
     }
@@ -1900,7 +2028,7 @@ class FanHost(
     private fun launchFromPanel(app: com.repl.bubbledrawer.pinyin.BubbleApp) {
         val rect = moreRect
         hideMorePanel(animated = false)
-        val snap = RemotePrefs.read(prefs)
+        val snap = prefsCache.get()
         val strategy: ILaunchStrategy =
             if (snap.freeform) FreeformLaunchStrategy(freeformTrigger()) else FullscreenLaunchStrategy()
         val ok = runCatching { strategy.launch(context, app) }.getOrDefault(false)
@@ -2010,6 +2138,7 @@ class FanHost(
         quickPayReceiver = null
         pinsListener?.let { runCatching { prefs.unregisterOnSharedPreferenceChangeListener(it) } }
         pinsListener = null
+        prefsCache.close()
         mainHandler.removeCallbacks(timeout)
         // 校准会话属于这个实例：热重载时把采集停掉（App 那边的 active 由用户/超时收尾，这里不广播
         // —— hook 进程也写不了远程组）。这条路径可能不在主线程（ModuleMain → SystemUiHookInstaller
@@ -2017,6 +2146,11 @@ class FanHost(
         // View 那边的移除由 removeCalibrationHint 自己判断线程。
         cancelCalibration("DESTROY")
         pressureDetector.destroy()
+        fadingMorePanel?.let { old ->
+            fadingMorePanel = null
+            old.animate().cancel()
+            runCatching { wm.removeViewImmediate(old) }
+        }
         hideMorePanel(animated = false)
         tearFanWindowsNow()
         dock.destroy()

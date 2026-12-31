@@ -1783,21 +1783,14 @@ private fun ShortcutIcon(
 
     Box(modifier = Modifier.size(size)) {
         if (activeBmp != null) {
-            val isTransparent = remember(activeBmp) {
-                ShortcutRepository.isTransparentBitmap(activeBmp)
+            val visual = remember(item.pinKey, activeBmp) {
+                ShortcutRepository.analyzeIcon(item, activeBmp)
             }
-            if (isTransparent) {
-                val isLight = remember(activeBmp) {
-                    ShortcutRepository.isLightForeground(activeBmp)
-                }
+            if (visual.isTransparent) {
                 // 透明底的 shortcut：经过视觉归一化（Foreground Normalization），
                 // 剔除无效边缘空白，将前景图案尺寸与重心严格归一化居中，并提供高品质圆形底座。
-                // 归一化结果按 pinKey 缓存（[ShortcutRepository.normalizedForeground]）：
-                // 组合里逐像素重算 + 每次滚回来都新建一张位图是白花的。
-                val normalizedBmp = remember(activeBmp) {
-                    ShortcutRepository.normalizedForeground(item, activeBmp)
-                }
-                val plateBg = if (isLight) {
+                // 分析与归一化结果统一由 [ShortcutRepository.analyzeIcon] 单次 getPixels 计算并缓存。
+                val plateBg = if (visual.isLight) {
                     MiuixTheme.colorScheme.surfaceVariant
                 } else {
                     Color.White
@@ -1811,7 +1804,7 @@ private fun ShortcutIcon(
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
-                        bitmap = normalizedBmp.asImageBitmap(),
+                        bitmap = visual.imageBitmap,
                         contentDescription = item.label,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Fit,
@@ -1820,7 +1813,7 @@ private fun ShortcutIcon(
             } else {
                 // 实底图标：直接充满圆形显示，不加多余 padding
                 Image(
-                    bitmap = activeBmp.asImageBitmap(),
+                    bitmap = visual.imageBitmap,
                     contentDescription = item.label,
                     modifier = Modifier
                         .fillMaxSize()

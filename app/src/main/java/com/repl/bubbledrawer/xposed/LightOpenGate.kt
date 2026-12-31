@@ -59,8 +59,14 @@ class LightOpenGate(
     private val prefs: SharedPreferences,
 ) {
     private val watcher = LightOpenWatcher(prefs)
+    private val prefsCache = RemotePrefsCache(prefs)
 
     private var loader: ClassLoader? = null
+
+    fun dispose() {
+        watcher.close()
+        prefsCache.close()
+    }
 
     @Volatile
     private var homePackages: Set<String> = LightOpen.BUILTIN_HOME_PACKAGES
@@ -158,7 +164,7 @@ class LightOpenGate(
             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
             .setId("bubbledrawer.freeform.avoid_source")
             .intercept { chain ->
-                if (runCatching { RemotePrefs.read(prefs).flymeFreeformNoOffset }.getOrDefault(false)) {
+                if (runCatching { prefsCache.get().flymeFreeformNoOffset }.getOrDefault(false)) {
                     return@intercept null
                 }
                 val pkg = chain.args.getOrNull(1) as? String

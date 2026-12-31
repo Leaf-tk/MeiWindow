@@ -24,13 +24,18 @@ object ModuleResources {
     @Volatile
     private var cached: Context? = null
 
-    /** Module package context (resources + code), or null if PM cannot resolve it. */
-    fun packageContext(host: Context): Context? = cached ?: runCatching {
-        host.createPackageContext(
-            MODULE_PACKAGE,
-            Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY,
-        )
-    }.getOrNull()?.also { cached = it }
+    /** Module package context (resources only — classloader comes from ModuleMain), or null if PM cannot resolve it. */
+    fun packageContext(host: Context): Context? {
+        cached?.let { return it }
+        return synchronized(this) {
+            cached ?: runCatching {
+                host.createPackageContext(
+                    MODULE_PACKAGE,
+                    Context.CONTEXT_IGNORE_SECURITY,
+                )
+            }.getOrNull()?.also { cached = it }
+        }
+    }
 
     /**
      * Fan-facing Context: resources/classloader from the module package context,
