@@ -219,9 +219,9 @@
     <string name="light_open_enable_summary">开启后下面各项才会生效（全部默认关闭）</string>
     <string name="light_open_section_notification">通知</string>
     <string name="light_open_notif_portrait">竖屏通知以小窗打开</string>
-    <string name="light_open_notif_portrait_summary">竖屏时点击通知，该应用在小窗里打开而不是全屏</string>
+    <string name="light_open_notif_portrait_summary">竖屏点通知用小窗打开。当前应用的通知按系统方式打开。</string>
     <string name="light_open_notif_landscape">横屏通知以小窗打开</string>
-    <string name="light_open_notif_landscape_summary">横屏（看视频、玩游戏）时点击通知，该应用在小窗里打开</string>
+    <string name="light_open_notif_landscape_summary">横屏点通知用小窗打开。当前应用的通知按系统方式打开。</string>
     <string name="light_open_section_control_center">控制中心</string>
     <string name="light_open_control_center">长按磁贴以小窗打开</string>
     <string name="light_open_control_center_summary">控制中心里长按带设置页的磁贴，打开的页面落在小窗</string>

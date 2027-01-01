@@ -245,7 +245,7 @@ class LightOpenSystemUi(
                 val decision = if (!settings.enabled || packageName == null || packageName in SYSTEM_PACKAGES) {
                     LightOpenDecision.LEAVE
                 } else {
-                    LightOpen.notificationDecision(settings, packageName, portrait, keyguardLocked)
+                    notificationDecision(context, settings, packageName, portrait, keyguardLocked)
                 }
                 module.log(
                     Log.INFO,
@@ -433,7 +433,7 @@ class LightOpenSystemUi(
     ): LightOpenDecision = when {
         target == null || target in SYSTEM_PACKAGES -> LightOpenDecision.LEAVE
         kind == LaunchKind.NOTIFICATION ->
-            LightOpen.notificationDecision(settings, target, isPortrait(context), keyguardBlocked(context))
+            notificationDecision(context, settings, target, isPortrait(context), keyguardBlocked(context))
         kind == LaunchKind.CONTROL_CENTER ->
             LightOpen.controlCenterDecision(settings, target, keyguardBlocked(context))
         else -> LightOpenDecision.LEAVE
@@ -505,7 +505,7 @@ class LightOpenSystemUi(
                 val decision = if (packageName == null || packageName in SYSTEM_PACKAGES) {
                     LightOpenDecision.LEAVE
                 } else {
-                    LightOpen.notificationDecision(settings, packageName, portrait, keyguardLocked)
+                    notificationDecision(context, settings, packageName, portrait, keyguardLocked)
                 }
                 module.log(
                     Log.INFO,
@@ -629,7 +629,7 @@ class LightOpenSystemUi(
                 val packageName = runCatching { pendingIntent.creatorPackage }.getOrNull()
                 val portrait = isPortrait(context)
                 val keyguardLocked = keyguardBlocked(context)
-                val decision = LightOpen.notificationDecision(settings, packageName, portrait, keyguardLocked)
+                val decision = notificationDecision(context, settings, packageName, portrait, keyguardLocked)
                 module.log(
                     Log.INFO,
                     TAG,
@@ -796,7 +796,7 @@ class LightOpenSystemUi(
         val keyguardLocked = if (kind == LaunchKind.UNKNOWN) false else keyguardBlocked(context)
         val decision = when (kind) {
             LaunchKind.NOTIFICATION ->
-                LightOpen.notificationDecision(settings, target, isPortrait(context), keyguardLocked)
+                notificationDecision(context, settings, target, isPortrait(context), keyguardLocked)
             LaunchKind.CONTROL_CENTER -> LightOpen.controlCenterDecision(settings, target, keyguardLocked)
             LaunchKind.UNKNOWN -> LightOpenDecision.LEAVE
         }
@@ -849,6 +849,29 @@ class LightOpenSystemUi(
         return kind
     }
 
+    private fun notificationDecision(
+        context: Context?,
+        settings: com.repl.bubbledrawer.lightopen.LightOpenSettings,
+        target: String?,
+        portrait: Boolean,
+        locked: Boolean,
+    ): LightOpenDecision {
+        val decision = LightOpen.notificationDecision(settings, target, portrait, locked) {
+            foregroundPackage(context)
+        }
+        if (target != null && decision == LightOpenDecision.LEAVE) {
+            val old = armed.get()
+            if (old?.pendingIntentLaunch == true && old.packageName == target) armed.compareAndSet(old, null)
+        }
+        return decision
+    }
+
+    @Suppress("DEPRECATION")
+    private fun foregroundPackage(context: Context?): String? = runCatching {
+        context?.getSystemService(android.app.ActivityManager::class.java)
+            ?.getRunningTasks(1)?.firstOrNull()?.topActivity?.packageName
+    }.getOrNull()
+
     private fun armFromPendingIntent(pendingIntent: PendingIntent, context: Context, source: String): Armed? {
         val settings = watcher.current()
         if (!settings.enabled) return null
@@ -865,7 +888,7 @@ class LightOpenSystemUi(
             ?: innerPackage?.takeIf { it !in SYSTEM_PACKAGES }
         val portrait = isPortrait(context)
         val keyguardLocked = keyguardBlocked(context)
-        val decision = LightOpen.notificationDecision(settings, packageName, portrait, keyguardLocked)
+        val decision = notificationDecision(context, settings, packageName, portrait, keyguardLocked)
         module.log(
             Log.INFO,
             TAG,
@@ -929,6 +952,10 @@ class LightOpenSystemUi(
                     return@intercept chain.proceed()
                 }
                 val context = getContext(pending.context)
+                // ActivityOptions may be consumed after focus has already changed.
+                if (pending.pendingIntentLaunch && pending.packageName == foregroundPackage(context)) {
+                    return@intercept chain.proceed()
+                }
                 if (context != null && keyguardBlocked(context)) {
                     module.log(
                         Log.INFO,

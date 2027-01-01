@@ -225,12 +225,16 @@ object LightOpen {
         creatorPackage: String?,
         isPortrait: Boolean,
         keyguardLocked: Boolean,
+        foreground: () -> String? = { null },
     ): LightOpenDecision {
         if (!settings.enabled) return LightOpenDecision.LEAVE
         if (keyguardLocked) return LightOpenDecision.LEAVE
         if (creatorPackage.isNullOrBlank()) return LightOpenDecision.LEAVE
         val on = if (isPortrait) settings.notificationPortrait else settings.notificationLandscape
-        return if (on) LightOpenDecision.FORCE_FREEFORM else LightOpenDecision.LEAVE
+        if (!on) return LightOpenDecision.LEAVE
+        // If foreground lookup fails, retain the existing orientation policy.
+        if (creatorPackage == foreground()) return LightOpenDecision.LEAVE
+        return LightOpenDecision.FORCE_FREEFORM
     }
 
     /** 控制中心长按磁贴是否强制小窗（锁屏上的长按同样交给 MIUI 的解锁流程）。 */
